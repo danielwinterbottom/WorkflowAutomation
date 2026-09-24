@@ -61,3 +61,12 @@ Regenerating a file this workflow made itself needs no flag.
 
 The `Run3_2022` artefacts committed in August 2026 predate this and carry no header, so the chain
 refuses to touch them until they are either regenerated deliberately or adopted.
+
+## Freshly derived files and the checkout
+
+A derived file the workflow has just written is an uncommitted change in the HiggsDNA checkout.
+It does not stop the checkout counting as current: the file carries the workflow's provenance
+header and is exactly what the next stage reads, so the standard analysis can follow the
+derivation without a commit in between. Any other local change still does. Commit the derived
+files once the era is done; the checkout refuses to move to another pinned commit while they are
+uncommitted, so that they are never lost to a fast-forward.

@@ -223,6 +223,40 @@ class DerivedArtefactTests(unittest.TestCase):
             with self.assertRaisesRegex(BootstrapError, "no provenance header"):
                 task.run()
 
+    def test_an_unfinished_tree_is_not_summed(self):
+        from workflow_automation.tasks import DitauEffectiveEventStatus
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            checkout = self.build(root)
+            produced = checkout / "output/effective/test/Run3_2022/DY"
+            produced.mkdir(parents=True)
+            (produced / "a.txt").write_text("n_eff = 1\n")
+            task = self.task(DitauEffectiveEventCounts, root, allow_overwrite=True)
+            totals = {"Events": (5198, 5199, 1), "EventsNotSelected": (5199, 5199, 0)}
+
+            def classify(self, jobs_dir):
+                completed, expected, failed = totals[str(self.tree)]
+                return {"totals": {"completed": completed, "expected": expected, "failed": failed}}
+
+            with patch.object(DitauEffectiveEventStatus, "jobs_directory", return_value=root), patch.object(
+                DitauEffectiveEventStatus, "classify", classify
+            ):
+                with self.assertRaisesRegex(BootstrapError, "Events tree for Run3_2022 is not complete"):
+                    task.run()
+
+    def test_a_tree_never_receipted_is_not_summed_either(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            checkout = self.build(root)
+            produced = checkout / "output/effective/test/Run3_2022/DY"
+            produced.mkdir(parents=True)
+            (produced / "a.txt").write_text("n_eff = 1\n")
+            task = self.task(DitauEffectiveEventCounts, root, allow_overwrite=True)
+
+            with self.assertRaisesRegex(BootstrapError, "no submission receipt"):
+                task.run()
+
     def test_missing_batch_output_is_reported_rather_than_summed_to_nothing(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

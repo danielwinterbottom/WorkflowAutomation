@@ -303,10 +303,15 @@ law run workflow_automation.tasks.RepositoryEnvironment \
 A downstream task should require only the `RepositoryEnvironment` instances it actually uses.
 Unrelated repositories remain untouched.
 
-## Current boundary: input discovery, but no processing or submission
+## The production chain
 
-The initial CP production is configured in `config/productions.json` for `Run3_2022` only. Generate
-an inspectable plan with:
+The sections above set up the controller, checkouts and environments. Everything after that, from
+sample discovery to submission, job status, derived files, post-processing and plots, is described
+in [`ditau-production.md`](ditau-production.md) and driven end to end by `DitauAdvance`; the
+commands are in [`quick-start.md`](quick-start.md). What follows is the historical account of the
+first steps of that chain, kept because the tasks and their outputs are unchanged.
+
+The CP production is configured in `config/productions.json`. Generate an inspectable plan with:
 
 ```bash
 law run workflow_automation.tasks.DitauProductionPlan \

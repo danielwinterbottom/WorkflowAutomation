@@ -18,6 +18,8 @@ from workflow_automation.tasks import (
     GridCredentialCheck,
     RepositoryCheckout,
     RepositoryEnvironment,
+    input_fraction,
+    select_file_fraction,
 )
 
 
@@ -38,14 +40,13 @@ class GridCredentialCheckTests(unittest.TestCase):
 
 
 class DitauInputPreparationTests(unittest.TestCase):
-    def test_requires_plan_and_one_manifest_for_2022_test(self):
+    def test_requires_plan_and_one_manifest_per_configured_era(self):
         requirements = DitauInputPreparation().requires()
 
         self.assertIsInstance(requirements["plan"], DitauProductionPlan)
-        self.assertEqual(len(requirements["sample_manifests"]), 1)
-        manifest = requirements["sample_manifests"][0]
-        self.assertIsInstance(manifest, DitauSampleManifest)
-        self.assertEqual(manifest.era, "Run3_2022")
+        manifests = requirements["sample_manifests"]
+        self.assertTrue(all(isinstance(item, DitauSampleManifest) for item in manifests))
+        self.assertEqual([item.era for item in manifests], ["Run3_2022", "Run3_2022EE"])
 
 
 class DitauSampleManifestTests(unittest.TestCase):
@@ -656,6 +657,26 @@ class DitauEffectiveEventResubmissionTests(unittest.TestCase):
             )
             self.assertFalse(task.complete())
 
+    def test_a_completed_round_makes_room_for_another(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            self.write_jobs(root, failed=1)
+            task = self.task(root, allow=True)
+            intent = task.intent_path()
+            intent.parent.mkdir(parents=True, exist_ok=True)
+            intent.write_text('{"status": "completed"}')
+            (task.state_dir() / "plan.json").write_text(
+                json.dumps({"commands": [{"tree": "Events", "cwd": str(root), "environment_bin": "x"}]})
+            )
+            (root / "jobs/AN-Sample.sub").write_text(
+                "executable = x\nrequest_cpus = 1\nrequest_memory = 8000\n+MaxRuntime = 10799\nqueue 3\n"
+            )
+            (root / "jobs/AN-Sample.sh").write_text("#!/bin/sh\n")
+            with patch("workflow_automation.tasks.run_program", return_value=""):
+                task.run()
+            self.assertTrue(intent.is_file())
+            self.assertEqual(len(list(intent.parent.glob("Events.*.json"))), 1)
+
     def test_an_unresolved_intent_blocks_retry(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -833,6 +854,57 @@ class ResubmissionGenerationTests(unittest.TestCase):
             task.run()
         return task, calls
 
+    TRACEBACK = "Traceback (most recent call last):\n  ...\nIndexError: map::at\n"
+    TERMINATED = "005 (100.001.001) Job terminated.\n"
+
+    def receipt_commit(self, root: Path, commit: str) -> None:
+        receipt = self.task(root).state_dir() / "submission-receipts" / "Events.json"
+        data = json.loads(receipt.read_text())
+        data["higgsdna_commit"] = commit
+        receipt.write_text(json.dumps(data))
+
+    def test_a_code_fault_is_not_resubmitted_on_its_own(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            self.build(root, stderr=self.TRACEBACK, log=self.TERMINATED)
+            with self.assertRaisesRegex(BootstrapError, "nothing can be resubmitted"):
+                self.run_task(root)
+
+    def test_after_a_fix_the_same_checkout_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            self.build(root, stderr=self.TRACEBACK, log=self.TERMINATED)
+            self.receipt_commit(root, "a" * 40)
+            task = DitauEffectiveEventResubmission(
+                production="test", era="Run3_2022", tree="Events",
+                allow_submission=True, after_fix=True, workspace=str(root),
+            )
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                with self.assertRaisesRegex(BootstrapError, "still at aaaaaaaaaaaa"):
+                    task.run()
+
+    def test_after_a_fix_a_code_fault_is_resubmitted_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            jobs = self.build(root, stderr=self.TRACEBACK, log=self.TERMINATED)
+            self.receipt_commit(root, "a" * 40)
+            task = DitauEffectiveEventResubmission(
+                production="test", era="Run3_2022", tree="Events",
+                allow_submission=True, after_fix=True, workspace=str(root),
+            )
+            calls = []
+            with patch("workflow_automation.tasks.run_git", return_value="b" * 40), patch(
+                "workflow_automation.tasks.run_program",
+                side_effect=lambda argv, cwd=None, env=None: calls.append(argv) or "",
+            ):
+                task.run()
+
+            self.assertEqual(len(calls), 1)
+            self.assertTrue((jobs / "workflow_resubmit" / "AN-Sample.1.sub").is_file())
+            receipt = json.loads(Path(task.output().path).read_text())
+            self.assertEqual(receipt["after_fix"], {"ran_with": "a" * 40, "now": "b" * 40})
+            self.assertEqual(receipt["submitted"][0]["cause"], "application")
+
     def test_a_timeout_is_resubmitted_as_a_single_core_medium_job(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -907,16 +979,191 @@ class ResubmissionGenerationTests(unittest.TestCase):
 
 class DitauProductionPlanTests(unittest.TestCase):
     def test_requires_higgsdna_environment(self):
-        requirement = DitauProductionPlan().requires()
+        requirements = DitauProductionPlan().requires()
 
-        self.assertIsInstance(requirement, RepositoryEnvironment)
-        self.assertEqual(requirement.repository, "HiggsDNA")
+        self.assertEqual(list(requirements), ["environment"])
+        self.assertIsInstance(requirements["environment"], RepositoryEnvironment)
+        self.assertEqual(requirements["environment"].repository, "HiggsDNA")
 
     def test_is_incomplete_when_environment_is_invalid(self):
         task = DitauProductionPlan()
 
         with patch.object(RepositoryEnvironment, "complete", return_value=False):
             self.assertFalse(task.complete())
+
+
+class FileFractionTests(unittest.TestCase):
+    def test_a_whole_production_keeps_every_file_in_order(self):
+        files = ["nano_2.root", "nano_0.root", "nano_1.root"]
+
+        self.assertEqual(select_file_fraction(files, 1), files)
+
+    def test_the_subset_is_spread_evenly_and_ignores_listing_order(self):
+        files = [f"nano_{index}.root" for index in range(8)]
+        expected = ["nano_2.root", "nano_6.root"]
+
+        self.assertEqual(select_file_fraction(files, 0.25), expected)
+        self.assertEqual(select_file_fraction(list(reversed(files)), 0.25), expected)
+
+    def test_rounds_to_the_nearest_whole_file(self):
+        files = [f"nano_{index}.root" for index in range(10)]
+
+        self.assertEqual(len(select_file_fraction(files, 0.34)), 3)
+        self.assertEqual(len(select_file_fraction(files, 0.36)), 4)
+
+    def test_a_small_dataset_keeps_at_least_one_file(self):
+        self.assertEqual(select_file_fraction(["only.root"], 0.1), ["only.root"])
+        self.assertEqual(len(select_file_fraction(["b.root", "a.root"], 0.1)), 1)
+
+    def test_defaults_to_the_whole_production(self):
+        self.assertEqual(input_fraction({}), 1.0)
+
+    def test_rejects_shares_that_are_not_a_share(self):
+        for value in (0, -0.5, 1.5, True, "0.1", None):
+            with self.subTest(value=value), self.assertRaises(BootstrapError):
+                input_fraction({"input_fraction": value})
+
+
+class ReducedProductionPlanTests(unittest.TestCase):
+    """A production configured with an input_fraction below one."""
+
+    def make_workspace(self, root, fraction, channels=("tt",)):
+        checkout = root / "HiggsDNA"
+        config_dir = checkout / "scripts/ditau/config"
+        config_dir.mkdir(parents=True)
+        for channel in channels:
+            (config_dir / f"ditau_analysis_{channel}.json").write_text(
+                json.dumps({"samplejson": "old.json", "year": "old"})
+            )
+        repositories = root / "repositories.json"
+        repositories.write_text(
+            json.dumps(
+                {
+                    "repositories": {
+                        "HiggsDNA": {
+                            "url": "https://example.invalid/HiggsDNA.git",
+                            "revision": "workflowautomation",
+                            "commit": "a" * 40,
+                            "directory": "HiggsDNA",
+                        }
+                    }
+                }
+            )
+        )
+        production = {
+            "analysis_type": "cp",
+            "eras": ["Run3_2022"],
+            "channels": list(channels),
+            "output": "output/test",
+        }
+        if fraction is not None:
+            production["input_fraction"] = fraction
+        productions = root / "productions.json"
+        productions.write_text(json.dumps({"productions": {"test": production}}))
+        task = DitauProductionPlan(
+            production="test",
+            config=str(repositories),
+            productions_config=str(productions),
+            workspace=str(root),
+        )
+        for channel in channels:
+            manifest = task.full_manifest("Run3_2022", channel)
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "Muon_C": [f"root://x/muon_{index}.root" for index in range(8)],
+                        "Tiny": ["root://x/tiny_0.root"],
+                    }
+                )
+            )
+        task.full_manifest("Run3_2022", "MC").write_text(
+            json.dumps({"Tiny": ["root://x/tiny_0.root"]})
+        )
+        return task
+
+    def test_a_whole_production_points_at_the_discovered_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task = self.make_workspace(Path(temporary_directory), None)
+
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                task.run()
+
+            plan = json.loads(Path(task.output().path).read_text())
+            self.assertEqual(plan["input_fraction"], 1.0)
+            self.assertNotIn("file_selection", plan["commands"][0])
+            analysis = json.loads(
+                (task.state_dir() / "analysis-configs" / "Run3_2022__tt.json").read_text()
+            )
+            self.assertEqual(analysis["samplejson"], str(task.full_manifest("Run3_2022", "tt")))
+            self.assertFalse(task.reduced_manifest("Run3_2022", "tt").exists())
+
+    def test_a_share_is_cut_from_the_manifest_and_recorded(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task = self.make_workspace(Path(temporary_directory), 0.25)
+
+            self.assertIn("manifest_Run3_2022", task.requires())
+            self.assertIsInstance(task.requires()["manifest_Run3_2022"], DitauSampleManifest)
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                task.run()
+
+            plan = json.loads(Path(task.output().path).read_text())
+            self.assertEqual(plan["input_fraction"], 0.25)
+            reduced_path = task.reduced_manifest("Run3_2022", "tt")
+            analysis = json.loads(
+                (task.state_dir() / "analysis-configs" / "Run3_2022__tt.json").read_text()
+            )
+            self.assertEqual(analysis["samplejson"], str(reduced_path))
+            argv = plan["commands"][0]["argv"]
+            self.assertEqual(
+                argv[argv.index("--json-analysis") + 1],
+                str(task.state_dir() / "analysis-configs" / "Run3_2022__tt.json"),
+            )
+            reduced = json.loads(reduced_path.read_text())
+            self.assertEqual(
+                reduced,
+                {
+                    "Muon_C": ["root://x/muon_2.root", "root://x/muon_6.root"],
+                    "Tiny": ["root://x/tiny_0.root"],
+                },
+            )
+            selection = plan["commands"][0]["file_selection"]
+            self.assertEqual(selection["requested"], 0.25)
+            self.assertEqual(selection["selected_files"], 3)
+            self.assertEqual(selection["available_files"], 9)
+            self.assertEqual(selection["datasets"]["Tiny"]["achieved"], 1.0)
+            self.assertEqual(selection["datasets"]["Tiny"]["kind"], "mc")
+            self.assertEqual(selection["datasets"]["Muon_C"]["achieved"], 0.25)
+            self.assertEqual(selection["datasets"]["Muon_C"]["kind"], "data")
+            self.assertEqual(selection["achieved_data"], 0.25)
+            self.assertEqual(selection["achieved_mc"], 1.0)
+            # The discovered manifest is left exactly as discovery wrote it.
+            full = json.loads(task.full_manifest("Run3_2022", "tt").read_text())
+            self.assertEqual(len(full["Muon_C"]), 8)
+
+    def test_the_share_and_the_manifest_are_part_of_the_fingerprint(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            task = self.make_workspace(root, 0.25)
+
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                before = task.current_fingerprint()
+                manifest = task.full_manifest("Run3_2022", "tt")
+                manifest.write_text(json.dumps({"Muon_C": ["root://x/muon_0.root"]}))
+                self.assertNotEqual(task.current_fingerprint(), before)
+
+    def test_a_missing_manifest_makes_the_plan_incomplete_rather_than_crash(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            task = self.make_workspace(root, 0.25)
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                task.run()
+            task.full_manifest("Run3_2022", "tt").unlink()
+
+            with patch.object(RepositoryEnvironment, "complete", return_value=True), patch.object(
+                DitauSampleManifest, "complete", return_value=True
+            ), patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                self.assertFalse(task.complete())
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@
       "analysis_type": "cp",
       "input_snapshot": "2026-08-25",
       "eras": [
-        "Run3_2022"
+        "Run3_2022",
+        "Run3_2022EE"
       ],
       "channels": [
         "tt",

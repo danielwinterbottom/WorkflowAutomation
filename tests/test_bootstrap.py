@@ -117,6 +117,55 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(git("rev-parse", "HEAD", cwd=checkout), updated_commit)
         self.assertTrue(repository_is_current(repository, checkout))
 
+    def derived_file(self) -> Path:
+        """A derived artefact tracked in the fixture repository, as in HiggsDNA."""
+        relative = "scripts/ditau/config/Run3_2022/params.yaml"
+        path = self.source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("lumi: 1\n")
+        git("add", relative, cwd=self.source)
+        git("commit", "-m", "params", cwd=self.source)
+        commit = git("rev-parse", "HEAD", cwd=self.source)
+        configuration = json.loads(self.config.read_text())
+        configuration["repositories"]["HiggsDNA"]["commit"] = commit
+        self.config.write_text(json.dumps(configuration))
+        bootstrap(self.config, self.workspace, [])
+        return self.workspace / "HiggsDNA" / relative
+
+    def test_a_derived_file_the_workflow_wrote_leaves_the_checkout_current(self) -> None:
+        path = self.derived_file()
+        repository = load_repositories(self.config)[0]
+        checkout = self.workspace / "HiggsDNA"
+        self.assertTrue(repository_is_current(repository, checkout))
+
+        path.write_text('# workflow-automation-provenance: {"inputs":{}}\nlumi: 2\n')
+
+        self.assertTrue(repository_is_current(repository, checkout))
+        bootstrap(self.config, self.workspace, [])
+        self.assertIn("lumi: 2", path.read_text())
+
+    def test_the_same_file_edited_by_hand_does_not(self) -> None:
+        path = self.derived_file()
+        repository = load_repositories(self.config)[0]
+        checkout = self.workspace / "HiggsDNA"
+
+        path.write_text("lumi: 2\n")
+
+        self.assertFalse(repository_is_current(repository, checkout))
+
+    def test_derived_files_must_be_committed_before_the_checkout_moves(self) -> None:
+        path = self.derived_file()
+        path.write_text('# workflow-automation-provenance: {"inputs":{}}\nlumi: 2\n')
+        (self.source / "README.md").write_text("updated fixture\n")
+        git("add", "README.md", cwd=self.source)
+        git("commit", "-m", "update fixture", cwd=self.source)
+        configuration = json.loads(self.config.read_text())
+        configuration["repositories"]["HiggsDNA"]["commit"] = git("rev-parse", "HEAD", cwd=self.source)
+        self.config.write_text(json.dumps(configuration))
+
+        with self.assertRaisesRegex(BootstrapError, "derived file"):
+            bootstrap(self.config, self.workspace, [])
+
     def test_refuses_to_update_checkout_with_local_changes(self) -> None:
         bootstrap(self.config, self.workspace, [])
         checkout = self.workspace / "HiggsDNA"

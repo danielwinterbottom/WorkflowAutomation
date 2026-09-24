@@ -22,6 +22,7 @@ WALLTIME = "walltime"
 MEMORY = "memory"
 INFRASTRUCTURE = "infrastructure"
 APPLICATION = "application"
+RACE = "race"
 INCOMPLETE = "incomplete"
 ATTEMPTS = "attempts"
 STALLED = "stalled"
@@ -32,7 +33,10 @@ UNKNOWN = "unknown"
 # exhausted the site's run-count limit, because the farm has already tried it
 # repeatedly; and a stalled job, which was alive but doing nothing and needs
 # looking at rather than running again.
-RETRYABLE = {WALLTIME, MEMORY, INFRASTRUCTURE, INCOMPLETE}
+# A race between jobs of one dataset is not a fault in the code either, but
+# unlike an application error it does not recur on its own: run alone, the
+# same job simply finishes.
+RETRYABLE = {WALLTIME, MEMORY, INFRASTRUCTURE, INCOMPLETE, RACE}
 
 
 @dataclass(frozen=True)
@@ -254,6 +258,12 @@ _MEMORY_PATTERNS = (
     re.compile(r"cgroup\s+memory\s+limit", re.IGNORECASE),
     re.compile(r"higher\s+request_memory", re.IGNORECASE),
 )
+# Jobs of one dataset write into one directory; the first to create it wins and
+# the rest, having checked a moment earlier, fail. Nothing was wrong with the
+# input or the code path that matters, so this is read before the traceback is.
+_RACE_PATTERNS = (
+    re.compile(r"FileExistsError: \[Errno 17\] File exists"),
+)
 _APPLICATION_PATTERNS = (
     re.compile(r"^Traceback \(most recent call last\)", re.MULTILINE),
     re.compile(r"ModuleNotFoundError"),
@@ -337,6 +347,8 @@ def classify_failure(log_text: str = "", stderr_text: str = "", stdout_text: str
     # something a larger slot would finish.
     if any(pattern.search(combined) for pattern in _MEMORY_PATTERNS):
         return MEMORY
+    if any(pattern.search(combined) for pattern in _RACE_PATTERNS):
+        return RACE
     if any(pattern.search(combined) for pattern in _APPLICATION_PATTERNS):
         return APPLICATION
     if condor.strip() or combined.strip():

@@ -23,6 +23,87 @@ configured sample names, paths, or discovery code are detected automatically; re
 not visible without another dCache query. Changing this label invalidates sample discovery and all
 downstream products.
 
+## Processing a share of the inputs
+
+For a quick look at control plots a production can process a share of every dataset's files by
+setting `input_fraction` on it, for example `"input_fraction": 0.1`. Give such a run its own
+production name and `output`, so it never mixes with a whole production. The share is applied
+by the plan, per channel and era, to the standard-analysis manifests only: each dataset keeps an
+evenly spread subset of its sorted files, never fewer than one, written next to the generated
+analysis configurations. The discovered manifests are left exactly as discovery wrote them, and
+the plan records the share each dataset actually got, since rounding to whole files makes small
+datasets over-represented.
+
+Data and simulation are cut by the same share, and the effective-event counts, stitching and
+parameter files in the checkout stay those of the full samples. A simulated sample processed at
+share s therefore stands at s times its full-luminosity yield, and the data at its own share d, so
+the plot plan writes a per-channel copy of the era's parameter files under the plots' state,
+with each simulated sample's effective events scaled by s/d, and points the configuration there.
+Files are taken as equal in size, so this is exact for the simulation and the plots are
+normalised to the data's share; it also corrects datasets with too few files for the share,
+which would otherwise stand out by up to 1/share. The plotting stage then plots everything that
+was processed; the luminosity written on the plots is that of the full era. Stitching weights,
+applied when the events are processed, are not corrected, so the jet-binned Drell-Yan and W
+samples can be off by the few percent by which their shares differ. The effective-event trees
+never see the share: their counts are a property of the full samples and are kept in the
+repository.
+
+## Which channels a HiggsDNA change reaches
+
+A new HiggsDNA commit changes the plan's fingerprint, so every receipt goes stale, but a change to
+the tau energy scale cannot alter the mm channel and a simulation-only correction cannot alter the
+data. `DitauStandardAnalysisChanges` reports, per channel of an era, whether a data run and a
+simulation run would each see something changed since the channel was submitted, and lists the
+files. It writes `status/changes-<era>.json` and never submits anything.
+
+What a channel reads is derived from HiggsDNA rather than maintained by hand: the code the ditau
+workflow imports and the payloads that code opens are shared by every channel; the channel's
+analysis configuration names the corrections applied to data (`corrections_data`) and to simulation
+(`corrections`); the systematics registries say which function each is, and the function's source
+names its payload files. Payloads filed by period are narrowed to the era, so a 2025 payload does
+not reach a 2022 channel, and classifier models to the channel. A correction name nothing can
+place is listed as unmapped and treated as shared. Each submission records a snapshot of these
+files; submissions made before snapshots existed are compared against the commit current when
+they started, and the report says which basis it used.
+
+The report only informs. To redo a channel, run `DitauStandardAnalysisSubmission` with
+`--supersede` as well as `--allow-submission`: it moves the channel's earlier intent, receipt and
+snapshot aside under `superseded/`, together with the merge, conversion and plot state derived
+from them, records why, and submits afresh. It is refused when nothing the channel reads has
+changed. The analysis output on disk is left for the new jobs to overwrite.
+
+## Driving an era end to end
+
+Every stage is its own gated task so that each can be inspected and refused on its own, but the
+sequence is mechanical: submit, read the status, wait, resubmit what the site can answer, derive
+the counts, submit the next thing. `DitauAdvance` in `workflow_automation.drive` does the walking
+for one era. It brings the effective-event trees, the derived files, the standard analysis and
+then each channel's merge, conversion and control plots as far as they can go, resubmitting
+failures the site can answer once nothing of that group is still queued, and reports what it is
+waiting on. With `--wait` it polls until the plots are submitted.
+
+It adds no new way to submit: `--allow-submission` is passed down to the tasks that own each
+submission and their refusals are what stop it. So do failures in the code, which no resubmission
+can fix, and a resubmission round that was interrupted. A round that completed is set aside
+under its own timestamp so a later round can follow, each job's attempts still being capped.
+
+## Combining the eras
+
+Once every era of a production has its control plots, `TidalCombinedPlots` combines them per
+channel with TIDAL's `combine_eras.py`, which adds the datacards and draws the sum with the
+summed luminosity. It runs locally: a few dozen small files per channel. It refuses until every
+era has the same set of datacards, so a channel whose plot jobs are still running is never
+combined from a partial set, and its receipt records the datacards it summed, so a regenerated
+era makes the combination stale. The combined files go under the plot output in a directory named
+after the eras, `combined_2022` for the pair of 2022 eras that already had a name, otherwise
+`combined_<era>_<era>...`.
+
+```bash
+law run workflow_automation.tasks.TidalCombinedPlots \
+  --production cp_2022_test --channel mm \
+  --workspace /vols/cms/dw515/WorkflowAutomation/workspaces --local-scheduler
+```
+
 ## Grid credential prerequisite
 
 Creating a CMS proxy is interactive and remains a manual prerequisite:

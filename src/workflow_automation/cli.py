@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,41 @@ DEFAULT_CONTROLLER_ENV = PROJECT_ROOT / ".venv"
 
 class BootstrapError(RuntimeError):
     """Raised when repository state is unsafe or invalid."""
+
+
+class ProgramFailed(BootstrapError):
+    """A program exited unsuccessfully.
+
+    Its captured output travels with the error, so a caller that keeps records
+    can file the transcript rather than losing it with the process.
+    """
+
+    def __init__(self, message: str, stdout: str = "", stderr: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def describe_exit(code: int) -> str:
+    """Say how a process ended, naming the signal when one killed it.
+
+    A process that was killed reports a negative code, and "exit status -9"
+    hides that something outside the program ended it.
+    """
+    if code < 0:
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = f"signal {-code}"
+        return f"was killed by {name}"
+    return f"exited with status {code}"
+
+
+def last_lines(text: str, count: int) -> str:
+    lines = text.strip().splitlines()
+    kept = lines[-count:]
+    prefix = f"[... {len(lines) - len(kept)} earlier lines omitted]\n" if len(lines) > count else ""
+    return prefix + "\n".join(kept)
 
 
 @dataclass(frozen=True)
@@ -220,8 +257,16 @@ def run_program(
     except FileNotFoundError as exc:
         raise BootstrapError(f"required executable was not found: {arguments[0]}") from exc
     except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout).strip()
-        raise BootstrapError(detail or f"{' '.join(arguments)} failed") from exc
+        stdout = (exc.stdout or "").strip()
+        stderr = (exc.stderr or "").strip()
+        parts = [f"{Path(arguments[0]).name} {describe_exit(exc.returncode)}"]
+        if stderr:
+            parts.append(last_lines(stderr, 20))
+        if stdout:
+            # stderr alone is often only warnings; the program's last words are
+            # on stdout.
+            parts.append("last output:\n" + last_lines(stdout, 10))
+        raise ProgramFailed("\n".join(parts), stdout=stdout, stderr=stderr) from exc
     return result.stdout.strip()
 
 
@@ -291,23 +336,66 @@ def validate_existing(repository: Repository, destination: Path) -> str:
     return commit
 
 
+#: the files the workflow derives into a checkout and stamps as its own; the
+#: marker is provenance.MARKER, spelled out here so that this module, which
+#: provenance imports, need not import it back
+DERIVED_ARTEFACTS = re.compile(
+    r"^scripts/ditau/config/[^/]+/(effective_events|Stitching|params|params_DYfiltered)\.yaml$"
+)
+PROVENANCE_MARKER = "# workflow-automation-provenance:"
+
+
+def workflow_owned(destination: Path, relative: str) -> bool:
+    """Whether a modified file is a derived artefact this workflow stamped."""
+    if not DERIVED_ARTEFACTS.match(relative):
+        return False
+    try:
+        with (destination / relative).open("r", errors="replace") as stream:
+            return stream.readline().startswith(PROVENANCE_MARKER)
+    except OSError:
+        return False
+
+
+def local_changes(destination: Path) -> tuple[list[str], list[str]]:
+    """The checkout's uncommitted changes: foreign ones, and the workflow's own.
+
+    A derived artefact the workflow has just written is a local change too,
+    but not one anybody needs to resolve before going on: it is exactly what
+    the next stage reads, and it is committed as housekeeping once the era is
+    done. Anything else modified is somebody's work in progress and stops
+    the checkout counting as current.
+    """
+    foreign: list[str] = []
+    owned: list[str] = []
+    for line in run_git(["status", "--porcelain"], cwd=destination).splitlines():
+        # run_git strips its output, so the porcelain status column may have
+        # lost its leading space; the code is whatever precedes the path.
+        code, _, relative = line.strip().partition(" ")
+        relative = relative.strip()
+        if code and set(code) == {"M"} and workflow_owned(destination, relative):
+            owned.append(relative)
+        else:
+            foreign.append(relative)
+    return foreign, owned
+
+
 def repository_is_current(repository: Repository, destination: Path) -> bool:
     """Check configured checkout identity without fetching or changing it."""
     try:
         commit = validate_existing(repository, destination)
         branch = run_git(["branch", "--show-current"], cwd=destination)
-        dirty = bool(run_git(["status", "--porcelain"], cwd=destination))
+        foreign, _ = local_changes(destination)
     except BootstrapError:
         return False
-    return not dirty and branch == repository.revision and commit == repository.commit
+    return not foreign and branch == repository.revision and commit == repository.commit
 
 
 def update_existing(repository: Repository, destination: Path) -> str:
     """Fast-forward a clean configured branch to its pinned commit."""
     commit = validate_existing(repository, destination)
     branch = run_git(["branch", "--show-current"], cwd=destination)
-    dirty = bool(run_git(["status", "--porcelain"], cwd=destination))
-    if dirty:
+    foreign, owned = local_changes(destination)
+    if foreign:
         raise BootstrapError(
             f"{destination} has local changes; commit or move them aside before updating"
         )
@@ -317,8 +405,15 @@ def update_existing(repository: Repository, destination: Path) -> str:
             f"{repository.revision!r}. Switch branches explicitly before rerunning setup"
         )
     if commit == repository.commit:
-        print(f"[ready] {repository.name}: {destination} ({commit[:12]}, clean)")
+        note = f"{len(owned)} derived file(s) awaiting commit" if owned else "clean"
+        print(f"[ready] {repository.name}: {destination} ({commit[:12]}, {note})")
         return commit
+    if owned:
+        raise BootstrapError(
+            f"{destination} holds {len(owned)} derived file(s) the workflow wrote but that are "
+            f"not committed ({', '.join(owned[:3])}{' ...' if len(owned) > 3 else ''}); commit "
+            "them before moving the checkout to another commit"
+        )
 
     print(
         f"[update] {repository.name}: {commit[:12]} -> {repository.commit[:12]} "

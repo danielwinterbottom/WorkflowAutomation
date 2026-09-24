@@ -12,7 +12,7 @@ from pathlib import Path
 import law
 import luigi
 
-from workflow_automation import batch, provenance
+from workflow_automation import batch, dependencies, provenance
 from workflow_automation.cli import (
     DEFAULT_CONFIG,
     DEFAULT_WORKSPACE,
@@ -50,6 +50,42 @@ def sha256_file(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def input_fraction(production: dict[str, object]) -> float:
+    """The share of each dataset's files the standard analysis processes.
+
+    A quick look at control plots does not need the whole production. Data and
+    simulation are cut by the same share, while the simulation keeps the
+    effective-event counts of its full samples, so both come out normalised to
+    the same reduced luminosity without the parameter files changing at all.
+    That is also why the share never reaches the effective-event trees: those
+    counts are a property of the full samples.
+    """
+    raw = production.get("input_fraction", 1)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 < raw <= 1:
+        raise BootstrapError(
+            f"input_fraction must be a number greater than 0 and at most 1, not {raw!r}"
+        )
+    return float(raw)
+
+
+def select_file_fraction(files: list[str], fraction: float) -> list[str]:
+    """A deterministic, evenly spread subset of a dataset's files.
+
+    Files are taken in sorted order at regular intervals, so the subset depends
+    neither on the order discovery listed them nor on which part of the
+    dataset happened to be written first. At least one file is always kept: a
+    dataset absent from the output would make every plot that names it fail,
+    whereas a small dataset that ends up over-represented is visible in the
+    plan, which records the share each dataset actually got.
+    """
+    if fraction >= 1:
+        return list(files)
+    ordered = sorted(files)
+    count = max(1, round(len(ordered) * fraction))
+    step = len(ordered) / count
+    return [ordered[int((index + 0.5) * step)] for index in range(count)]
 
 
 class RepositoryTask(law.Task):
@@ -335,13 +371,29 @@ class DitauProductionPlan(law.Task):
     workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
     environment_root = luigi.OptionalParameter(default=None, significant=False)
 
-    def requires(self) -> RepositoryEnvironment:
-        return RepositoryEnvironment(
-            repository="HiggsDNA",
-            config=self.config,
-            workspace=self.workspace,
-            environment_root=self.environment_root,
-        )
+    def requires(self) -> dict[str, law.Task]:
+        requirements: dict[str, law.Task] = {
+            "environment": RepositoryEnvironment(
+                repository="HiggsDNA",
+                config=self.config,
+                workspace=self.workspace,
+                environment_root=self.environment_root,
+            )
+        }
+        # A whole production only points at the manifests, so they can be
+        # discovered after planning. A share of one is cut from them, so they
+        # have to exist first.
+        if self.fraction() < 1:
+            for era in self.production_config()["eras"]:
+                requirements[f"manifest_{era}"] = DitauSampleManifest(
+                    production=self.production,
+                    era=era,
+                    config=self.config,
+                    productions_config=self.productions_config,
+                    workspace=self.workspace,
+                    environment_root=self.environment_root,
+                )
+        return requirements
 
     def state_dir(self) -> Path:
         return (
@@ -361,6 +413,23 @@ class DitauProductionPlan(law.Task):
         except KeyError as exc:
             raise BootstrapError(f"unknown production {self.production!r}") from exc
 
+    def fraction(self) -> float:
+        return input_fraction(self.production_config())
+
+    def full_manifest(self, era: str, channel: str) -> Path:
+        return (
+            self.state_dir() / "sample-manifests" / str(era) / "samples" / f"samples_{channel}.json"
+        )
+
+    def reduced_manifest(self, era: str, channel: str) -> Path:
+        """Where the share of a channel's manifest is written.
+
+        It lives with the generated analysis configurations rather than beside
+        the discovered manifest, whose receipt vouches for exactly the files
+        discovery wrote.
+        """
+        return self.state_dir() / "analysis-configs" / f"{era}__{channel}.samples.json"
+
     def current_fingerprint(self) -> str:
         production = self.production_config()
         repositories = {item.name: item for item in load_repositories(Path(self.config))}
@@ -374,10 +443,17 @@ class DitauProductionPlan(law.Task):
         for channel in production["channels"]:
             source = checkout / f"scripts/ditau/config/ditau_analysis_{channel}.json"
             digest.update(source.read_bytes())
+        # The reduced manifests are derived from the discovered ones, so a
+        # rediscovery has to produce a new plan. A whole production reads the
+        # manifests only when it runs, so its plan stays independent of them.
+        if self.fraction() < 1:
+            for era in production["eras"]:
+                for channel in production["channels"]:
+                    digest.update(sha256_file(self.full_manifest(era, channel)).encode())
         return digest.hexdigest()
 
     def complete(self) -> bool:
-        if not self.requires().complete():
+        if not all(item.complete() for item in self.requires().values()):
             return False
         if not self.output().exists():
             return False
@@ -386,6 +462,51 @@ class DitauProductionPlan(law.Task):
             return plan["input_fingerprint"] == self.current_fingerprint()
         except (BootstrapError, KeyError, OSError, json.JSONDecodeError):
             return False
+
+    def write_reduced_manifest(
+        self, era: str, channel: str, fraction: float
+    ) -> tuple[Path, dict[str, object]]:
+        """Cut one channel's manifest down to the production's share of files.
+
+        The share each dataset actually gets is recorded with the command,
+        because rounding to whole files makes it differ from the request, most
+        of all for datasets with only a few files.
+        """
+        manifest = json.loads(self.full_manifest(era, channel).read_text())
+        # Discovery writes the simulation, signal included, to its own list;
+        # whatever a channel reads beyond that is data. The plots need to know
+        # which is which to bring the two back to the same share.
+        simulation = set(json.loads(self.full_manifest(era, "MC").read_text()))
+        reduced = {name: select_file_fraction(files, fraction) for name, files in manifest.items()}
+        target = self.reduced_manifest(era, channel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(reduced, indent=2, sort_keys=True) + "\n")
+        datasets = {
+            name: {
+                "kind": "mc" if name in simulation else "data",
+                "selected": len(reduced[name]),
+                "available": len(files),
+                "achieved": len(reduced[name]) / len(files),
+            }
+            for name, files in manifest.items()
+        }
+
+        def share(kind: str | None) -> float | None:
+            chosen = [item for item in datasets.values() if kind in (None, item["kind"])]
+            available = sum(item["available"] for item in chosen)
+            if not available:
+                return None
+            return sum(item["selected"] for item in chosen) / available
+
+        return target, {
+            "requested": fraction,
+            "achieved": share(None),
+            "achieved_data": share("data"),
+            "achieved_mc": share("mc"),
+            "selected_files": sum(item["selected"] for item in datasets.values()),
+            "available_files": sum(item["available"] for item in datasets.values()),
+            "datasets": datasets,
+        }
 
     def run(self) -> None:
         production = self.production_config()
@@ -404,21 +525,22 @@ class DitauProductionPlan(law.Task):
         manifests = state / "submission-records"
         generated.mkdir(parents=True, exist_ok=True)
 
+        fraction = self.fraction()
         commands = []
         for era in production["eras"]:
             for channel in production["channels"]:
                 source = checkout / f"scripts/ditau/config/ditau_analysis_{channel}.json"
                 analysis = json.loads(source.read_text())
+                samplejson = self.full_manifest(era, channel)
+                file_selection = None
+                if fraction < 1:
+                    samplejson, file_selection = self.write_reduced_manifest(
+                        era, channel, fraction
+                    )
                 analysis.update(
                     {
                         "year": era,
-                        "samplejson": str(
-                            state
-                            / "sample-manifests"
-                            / str(era)
-                            / "samples"
-                            / f"samples_{channel}.json"
-                        ),
+                        "samplejson": str(samplejson),
                         "Run_Effective": False,
                         "EventsNotSelected": False,
                     }
@@ -430,34 +552,35 @@ class DitauProductionPlan(law.Task):
                 # rather than something that makes the plan's own file look edited.
                 target = generated / f"{era}__{channel}.json"
                 target.write_text(json.dumps(analysis, indent=4))
-                commands.append(
-                    {
-                        "stage": "standard-analysis",
-                        "era": era,
-                        "channel": channel,
-                        "submits_jobs": True,
-                        "cwd": str(checkout),
-                        # The generated job wrappers invoke a bare python3 under
-                        # `getenv = True`, so the workers take their interpreter
-                        # from the PATH this process submits with.
-                        "environment_bin": str(python.parent),
-                        "argv": [
-                            str(python),
-                            str(run_script),
-                            "--json-analysis",
-                            str(target),
-                            "--output",
-                            str(production["output"]),
-                            "--step",
-                            "standard",
-                            "--batch",
-                            "--channels",
-                            str(channel),
-                            "--submission-manifest-dir",
-                            str(manifests),
-                        ],
-                    }
-                )
+                command = {
+                    "stage": "standard-analysis",
+                    "era": era,
+                    "channel": channel,
+                    "submits_jobs": True,
+                    "cwd": str(checkout),
+                    # The generated job wrappers invoke a bare python3 under
+                    # `getenv = True`, so the workers take their interpreter
+                    # from the PATH this process submits with.
+                    "environment_bin": str(python.parent),
+                    "argv": [
+                        str(python),
+                        str(run_script),
+                        "--json-analysis",
+                        str(target),
+                        "--output",
+                        str(production["output"]),
+                        "--step",
+                        "standard",
+                        "--batch",
+                        "--channels",
+                        str(channel),
+                        "--submission-manifest-dir",
+                        str(manifests),
+                    ],
+                }
+                if file_selection is not None:
+                    command["file_selection"] = file_selection
+                commands.append(command)
 
         plan = {
             "schema_version": self.SCHEMA_VERSION,
@@ -466,6 +589,7 @@ class DitauProductionPlan(law.Task):
             "eras": production["eras"],
             "channels": production["channels"],
             "output": production["output"],
+            "input_fraction": fraction,
             "higgsdna_commit": run_git(["rev-parse", "HEAD"], cwd=checkout),
             "input_fingerprint": self.current_fingerprint(),
             "submission_enabled": False,
@@ -1384,10 +1508,38 @@ class CondorJobResubmission(law.Task):
     era = luigi.Parameter(default="Run3_2022")
     tree = luigi.ChoiceParameter(choices=("Events", "EventsNotSelected"))
     allow_submission = luigi.BoolParameter(default=False, significant=False)
+    after_fix = luigi.BoolParameter(
+        default=False,
+        significant=False,
+        description="also resubmit jobs that failed in the code, because the code has since "
+        "been fixed; refused while the checkout is still at the commit the jobs ran with",
+    )
     config = luigi.Parameter(default=str(DEFAULT_CONFIG), significant=False)
     productions_config = luigi.Parameter(default=str(DEFAULT_PRODUCTIONS), significant=False)
     workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
     environment_root = luigi.OptionalParameter(default=None, significant=False)
+
+    def fix_since_submission(self, checkout: Path) -> dict[str, str | None]:
+        """What the checkout has moved to since the jobs were submitted.
+
+        An application failure is never retried on its own: the same code
+        fails the same way. Retrying it is justified only by a fix, and the
+        one thing that can be checked here is that the checkout is no longer
+        at the commit the submission recorded. Jobs read the checkout when
+        they start, so the resubmitted ones run the fixed code.
+        """
+        now = run_git(["rev-parse", "HEAD"], cwd=checkout)
+        recorded = None
+        try:
+            recorded = json.loads(self.status().receipt_path().read_text()).get("higgsdna_commit")
+        except (OSError, json.JSONDecodeError):
+            pass
+        if recorded and recorded == now:
+            raise BootstrapError(
+                f"--after-fix was given but the checkout is still at {now[:12]}, the commit "
+                "the jobs ran with; resubmitting them would fail the same way"
+            )
+        return {"ran_with": recorded, "now": now}
 
     def status(self) -> DitauEffectiveEventStatus:
         """A probe, deliberately not a requirement.
@@ -1522,6 +1674,29 @@ class CondorJobResubmission(law.Task):
         target.write_text("\n".join(lines) + "\n")
         return target
 
+    @staticmethod
+    def set_aside_completed_intent(intent: Path) -> None:
+        """Make room for another round, but only after a round that finished.
+
+        Jobs can fail again after a resubmission, for a different reason, and
+        each job's attempts are capped separately. A round that completed is
+        history and is kept under its own timestamp; one that was interrupted
+        still has to be reconciled by a person, because what it submitted is
+        not fully known.
+        """
+        try:
+            status = json.loads(intent.read_text()).get("status")
+        except (OSError, json.JSONDecodeError):
+            status = None
+        if status != "completed":
+            raise BootstrapError(
+                f"resubmission intent already exists at {intent} and did not complete; "
+                "inspect Condor and the status report, then reconcile it manually before "
+                "any retry"
+            )
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        os.replace(intent, intent.with_name(f"{intent.stem}.{stamp}{intent.suffix}"))
+
     def run(self) -> None:
         if not self.allow_submission:
             raise BootstrapError(
@@ -1542,14 +1717,12 @@ class CondorJobResubmission(law.Task):
         site = batch.load_site(Path(str(self.batch_config)), str(self.site))
         intent = self.intent_path()
         if intent.exists():
-            raise BootstrapError(
-                f"resubmission intent already exists at {intent}; inspect Condor and the "
-                "status report, then reconcile it manually before any retry"
-            )
+            self.set_aside_completed_intent(intent)
 
         command = self.plan_command()
         checkout = Path(command["cwd"])
         history = self.load_state()
+        fix = self.fix_since_submission(checkout) if self.after_fix else None
 
         planned: list[dict[str, object]] = []
         skipped: list[dict[str, object]] = []
@@ -1567,10 +1740,13 @@ class CondorJobResubmission(law.Task):
             cpus, memory, runtime = batch.read_submit_resources(
                 jobs_dir / f"{failure['job']}.sub", site.runtime_attribute
             )
+            cause = str(failure["cause"])
+            if cause == batch.APPLICATION and fix is not None:
+                # The code was at fault and has been changed; the job itself
+                # showed no need for more time or memory.
+                cause = batch.INFRASTRUCTURE
             try:
-                slot, updated = site.escalate(
-                    str(failure["cause"]), runtime, memory, demand
-                )
+                slot, updated = site.escalate(cause, runtime, memory, demand)
             except BootstrapError as exc:
                 skipped.append({**failure, "reason": str(exc)})
                 continue
@@ -1600,6 +1776,7 @@ class CondorJobResubmission(law.Task):
                     "outstanding_before": outstanding,
                     "totals_before": classified["totals"],
                     "causes_before": classified["causes"],
+                    "after_fix": fix,
                     "planned": [
                         {"job": item["key"], "cause": item["failure"]["cause"],
                          "slot": item["slot"].describe()}
@@ -1671,6 +1848,7 @@ class CondorJobResubmission(law.Task):
             "outstanding_before": outstanding,
             "totals_before": classified["totals"],
             "causes_before": classified["causes"],
+            "after_fix": fix,
             "submitted": submitted,
             "skipped": [
                 {"job": f"{item['job']}:{item['proc']}", "cause": item["cause"],
@@ -1909,9 +2087,25 @@ class DitauEffectiveEventCounts(DitauDerivedArtefact):
             )
         return Path(str(output))
 
-    def run(self) -> None:
-        # The counts are summed from what the jobs wrote, so refuse clearly if
-        # they were never run rather than producing an empty or partial file.
+    def tree_status(self, tree: str) -> DitauEffectiveEventStatus:
+        return DitauEffectiveEventStatus(
+            production=self.production,
+            era=self.era,
+            tree=tree,
+            config=self.config,
+            productions_config=self.productions_config,
+            workspace=self.workspace,
+            environment_root=self.environment_root,
+        )
+
+    def check_precondition(self) -> None:
+        """Refuse to sum counts while any job of either tree is unfinished.
+
+        The summing script adds up whatever files are there. One job that
+        failed leaves one file's worth of events out of a sample's count, and
+        the total looks as plausible as the right one. So the jobs are asked
+        first, the same way the merge asks the analysis.
+        """
         produced = self.checkout() / self.effective_output() / str(self.era)
         if not produced.is_dir() or not any(produced.iterdir()):
             raise BootstrapError(
@@ -1919,6 +2113,25 @@ class DitauEffectiveEventCounts(DitauDerivedArtefact):
                 "DitauEffectiveEventSubmission, or restore the counts file that already "
                 "carried valid provenance"
             )
+        for tree in ("Events", "EventsNotSelected"):
+            status = self.tree_status(tree)
+            totals = status.classify(status.jobs_directory())["totals"]
+            if totals["completed"] != totals["expected"]:
+                raise BootstrapError(
+                    f"the {tree} tree for {self.era} is not complete "
+                    f"({totals['completed']}/{totals['expected']} jobs, {totals['failed']} "
+                    "failed); the counts would leave those files out. See "
+                    "DitauEffectiveEventStatus and DitauEffectiveEventResubmission"
+                )
+
+    def run(self) -> None:
+        # A file this workflow did not write is protected before anything
+        # else is asked; then the counts are summed from what the jobs wrote,
+        # so refuse clearly if they were never run, or not all ran, rather
+        # than producing an empty or partial file.
+        for item in (self.artefact(), *self.secondary_artefacts()):
+            provenance.guard_overwrite(item, bool(self.allow_overwrite))
+        self.check_precondition()
         super().run()
 
     def command(self) -> list[str]:
@@ -2164,13 +2377,84 @@ class DitauStandardAnalysisReadiness(law.Task):
         return list(data["productions"][str(self.production)]["channels"])
 
 
+def standard_analysis_changes(
+    state_dir: Path, checkout: Path, era: str, channel: str, sets: dict[str, object]
+) -> dict[str, object]:
+    """What has changed, for one channel, since its standard analysis was submitted.
+
+    The comparison is against the dependency snapshot recorded at submission.
+    Submissions made before snapshots existed are compared against the commit
+    that was current when they started, which the checkout's history gives:
+    it is kept at a pinned commit, so that is what ran. The report says which
+    basis was used. Nothing here decides anything; it only says which files a
+    data run and a simulation run would each see changed.
+    """
+    receipt_path = state_dir / "standard-receipts" / f"{era}__{channel}.json"
+    if not receipt_path.is_file():
+        return {"state": "not submitted", "basis": None, "data": [], "mc": []}
+    receipt = json.loads(receipt_path.read_text())
+    snapshot_path = receipt.get("dependency_snapshot")
+    if snapshot_path and Path(snapshot_path).is_file():
+        recorded = json.loads(Path(snapshot_path).read_text())
+        before = recorded["snapshot"]
+        basis = f"snapshot recorded at submission, commit {recorded['higgsdna_commit'][:12]}"
+    else:
+        intent_path = state_dir / "standard-intents" / f"{era}__{channel}.json"
+        started = None
+        if intent_path.is_file():
+            started = json.loads(intent_path.read_text()).get("started_at")
+        started = started or receipt.get("submitted_at")
+        if not started:
+            return {"state": "unknown", "basis": "the receipt records no time", "data": [], "mc": []}
+        commit = dependencies.commit_before(checkout, started)
+        before = dependencies.snapshot_at_commit(checkout, commit, sets)
+        basis = f"inferred from commit {commit[:12]}, current when the submission started"
+    after = dependencies.snapshot(checkout, sets)
+    affected = dependencies.affected_kinds(dependencies.compare(before, after))
+    state = "changed" if affected["data"] or affected["mc"] else "current"
+    return {"state": state, "basis": basis, **affected, "unmapped": sets["unmapped"]}
+
+
+#: the per-channel state a superseded submission leaves behind, relative to the
+#: production's state directory; the plots' entries are relative to plots/<era>
+SUPERSEDED_STATE = (
+    "standard-intents/{era}__{channel}.json",
+    "standard-intents/{era}__{channel}.command-output.log",
+    "standard-receipts/{era}__{channel}.json",
+    "standard-dependencies/{era}__{channel}.json",
+    "status/standard-{era}__{channel}.json",
+    "merge-intents/{era}__{channel}.json",
+    "merge-intents/{era}__{channel}.command-output.log",
+    "merge-receipts/{era}__{channel}.json",
+    "parquet-to-root-intents/{era}__{channel}.json",
+    "parquet-to-root-intents/{era}__{channel}.command-output.log",
+    "parquet-to-root-receipts/{era}__{channel}.json",
+    "plots/{era}/plot-intents/{channel}.json",
+    "plots/{era}/plot-receipts/{channel}.json",
+)
+
+
 class DitauStandardAnalysisSubmission(law.Task):
-    """Submit the standard analysis for one channel, with the usual safeguards."""
+    """Submit the standard analysis for one channel, with the usual safeguards.
+
+    A channel already submitted is not submitted again by accident: its intent
+    blocks a retry. When HiggsDNA has changed in a way that reaches the
+    channel, `--supersede` moves the earlier submission's state aside, along
+    with the merge, conversion and plot state that was derived from it, and
+    submits afresh. It is refused when nothing the channel reads has changed,
+    so a channel is never redone for a change that could not have altered it.
+    """
 
     production = luigi.Parameter(default="cp_2022_test")
     era = luigi.Parameter(default="Run3_2022")
     channel = luigi.Parameter()
     allow_submission = luigi.BoolParameter(default=False, significant=False)
+    supersede = luigi.BoolParameter(
+        default=False,
+        significant=False,
+        description="set aside this channel's earlier submission and what was derived from "
+        "it, then submit again; refused unless something the channel reads has changed",
+    )
     config = luigi.Parameter(default=str(DEFAULT_CONFIG), significant=False)
     productions_config = luigi.Parameter(default=str(DEFAULT_PRODUCTIONS), significant=False)
     workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
@@ -2197,6 +2481,92 @@ class DitauStandardAnalysisSubmission(law.Task):
     def intent_path(self) -> Path:
         return self.state_dir() / "standard-intents" / f"{self.era}__{self.channel}.json"
 
+    def snapshot_path(self) -> Path:
+        return self.state_dir() / "standard-dependencies" / f"{self.era}__{self.channel}.json"
+
+    def checkout(self) -> Path:
+        repositories = {item.name: item for item in load_repositories(Path(self.config))}
+        return Path(self.workspace).expanduser().resolve() / repositories["HiggsDNA"].directory
+
+    def dependency_sets(self) -> dict[str, object]:
+        """What this channel's jobs read, from the analysis configuration they run with."""
+        argv = self.command()["argv"]
+        analysis = json.loads(Path(argv[argv.index("--json-analysis") + 1]).read_text())
+        return dependencies.dependency_sets(
+            self.checkout(), str(self.era), str(self.channel), analysis
+        )
+
+    def changes(self) -> dict[str, object]:
+        return standard_analysis_changes(
+            self.state_dir(), self.checkout(), str(self.era), str(self.channel),
+            self.dependency_sets(),
+        )
+
+    def supersede_earlier(self) -> Path:
+        """Move the earlier submission's state aside, after checking it is due.
+
+        Everything derived from that submission goes with it: a merge or a
+        conversion receipt left behind would vouch for output the new jobs are
+        about to replace.
+        """
+        changes = self.changes()
+        if changes["state"] == "not submitted":
+            raise BootstrapError(
+                f"{self.era} {self.channel} has no earlier submission to supersede"
+            )
+        if changes["state"] != "changed":
+            raise BootstrapError(
+                f"nothing {self.era} {self.channel} reads has changed since its submission "
+                f"({changes['basis']}); there is no reason to submit it again"
+            )
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive = self.state_dir() / "superseded" / f"{stamp}__{self.era}__{self.channel}"
+        moved = []
+        for template in SUPERSEDED_STATE:
+            relative = template.format(era=self.era, channel=self.channel)
+            source = self.state_dir() / relative
+            if source.is_file():
+                target = archive / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(source, target)
+                moved.append(relative)
+        archive.mkdir(parents=True, exist_ok=True)
+        (archive / "why.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "superseded_at": datetime.now(timezone.utc).isoformat(),
+                    "era": str(self.era),
+                    "channel": str(self.channel),
+                    "changes": changes,
+                    "moved": moved,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        print(
+            f"[standard] {self.era} {self.channel}: superseded, {len(moved)} state files moved "
+            f"to {archive}; changed for data: {len(changes['data'])}, for simulation: "
+            f"{len(changes['mc'])}"
+        )
+        return archive
+
+    def write_snapshot(self, sets: dict[str, object]) -> None:
+        payload = {
+            "schema_version": 1,
+            "taken_at": datetime.now(timezone.utc).isoformat(),
+            "production": str(self.production),
+            "era": str(self.era),
+            "channel": str(self.channel),
+            "higgsdna_commit": run_git(["rev-parse", "HEAD"], cwd=self.checkout()),
+            "sets": sets,
+            "snapshot": dependencies.snapshot(self.checkout(), sets),
+        }
+        self.snapshot_path().parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot_path().write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
     def command(self) -> dict[str, object]:
         matches = [
             item
@@ -2215,6 +2585,11 @@ class DitauStandardAnalysisSubmission(law.Task):
         ).hexdigest()
 
     def complete(self) -> bool:
+        # Superseding is asked for explicitly, so the earlier receipt must not
+        # satisfy the task; whether the request is justified is checked when
+        # it runs.
+        if self.supersede:
+            return False
         if not self.output().exists():
             return False
         try:
@@ -2237,6 +2612,8 @@ class DitauStandardAnalysisSubmission(law.Task):
             )
         if not self.requires().complete():
             raise BootstrapError("standard-analysis readiness is no longer valid")
+        if self.supersede:
+            self.supersede_earlier()
         intent = self.intent_path()
         if intent.exists():
             raise BootstrapError(
@@ -2245,6 +2622,7 @@ class DitauStandardAnalysisSubmission(law.Task):
             )
         command = self.command()
         command_fingerprint = self.command_fingerprint()
+        sets = self.dependency_sets()
         intent.parent.mkdir(parents=True, exist_ok=True)
         temporary = intent.with_suffix(".json.tmp")
         temporary.write_text(
@@ -2305,6 +2683,9 @@ class DitauStandardAnalysisSubmission(law.Task):
             raise
 
         record = changed[0].resolve()
+        # What the jobs read, as it was when they were submitted: the basis
+        # on which a later change is judged to reach this channel or not.
+        self.write_snapshot(sets)
         receipt = {
             "schema_version": 1,
             "submitted_at": datetime.now(timezone.utc).isoformat(),
@@ -2315,6 +2696,8 @@ class DitauStandardAnalysisSubmission(law.Task):
             "command_fingerprint": command_fingerprint,
             "submission_record": str(record),
             "submission_record_sha256": sha256_file(record),
+            "higgsdna_commit": run_git(["rev-parse", "HEAD"], cwd=self.checkout()),
+            "dependency_snapshot": str(self.snapshot_path()),
         }
         self.output().dump(
             json.dumps(receipt, indent=2, sort_keys=True) + "\n", formatter="text"
@@ -2324,6 +2707,88 @@ class DitauStandardAnalysisSubmission(law.Task):
         completed["submission_receipt"] = self.output().path
         intent.write_text(json.dumps(completed, indent=2, sort_keys=True) + "\n")
         print(f"[standard] {self.era} {self.channel}: submitted, record {record.name}")
+
+
+class DitauStandardAnalysisChanges(law.Task):
+    """Report which channels a HiggsDNA change reaches, and for which inputs.
+
+    The plan's fingerprint says only that HiggsDNA changed. This says whether
+    the change is one the channel's data jobs, its simulation jobs, both, or
+    neither would have seen, so that a tau correction does not send the mm
+    channel back to the farm. It reports and writes its report; it never
+    decides to submit anything. Like the job-status reports it never counts
+    as complete, so it runs every time it is asked for.
+    """
+
+    production = luigi.Parameter(default="cp_2022_test")
+    era = luigi.Parameter(default="Run3_2022")
+    config = luigi.Parameter(default=str(DEFAULT_CONFIG), significant=False)
+    productions_config = luigi.Parameter(default=str(DEFAULT_PRODUCTIONS), significant=False)
+    workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
+    environment_root = luigi.OptionalParameter(default=None, significant=False)
+
+    def plan_task(self) -> DitauProductionPlan:
+        return DitauProductionPlan(
+            production=self.production,
+            config=self.config,
+            productions_config=self.productions_config,
+            workspace=self.workspace,
+            environment_root=self.environment_root,
+        )
+
+    def state_dir(self) -> Path:
+        return self.plan_task().state_dir()
+
+    def output(self) -> law.LocalFileTarget:
+        return law.LocalFileTarget(str(self.state_dir() / "status" / f"changes-{self.era}.json"))
+
+    def complete(self) -> bool:
+        return False
+
+    def checkout(self) -> Path:
+        repositories = {item.name: item for item in load_repositories(Path(self.config))}
+        return Path(self.workspace).expanduser().resolve() / repositories["HiggsDNA"].directory
+
+    def channels(self) -> list[str]:
+        return list(self.plan_task().production_config()["channels"])
+
+    def channel_report(self, channel: str) -> dict[str, object]:
+        checkout = self.checkout()
+        source = checkout / f"scripts/ditau/config/ditau_analysis_{channel}.json"
+        analysis = json.loads(source.read_text())
+        sets = dependencies.dependency_sets(checkout, str(self.era), channel, analysis)
+        return standard_analysis_changes(self.state_dir(), checkout, str(self.era), channel, sets)
+
+    def run(self) -> None:
+        checkout = self.checkout()
+        if not (checkout / "scripts/ditau/config").is_dir():
+            raise BootstrapError(f"no HiggsDNA checkout at {checkout}")
+        report = {
+            "schema_version": 1,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "production": str(self.production),
+            "era": str(self.era),
+            "higgsdna_commit": run_git(["rev-parse", "HEAD"], cwd=checkout),
+            "channels": {channel: self.channel_report(channel) for channel in self.channels()},
+        }
+        Path(self.output().path).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.output().path).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        print(f"[changes] {self.era}: what each channel's submission would see changed")
+        for channel, item in report["channels"].items():
+            if item["state"] in ("not submitted", "unknown"):
+                print(f"  {channel:3}  {item['state']}")
+                continue
+            summary = []
+            for kind, label in (("data", "data"), ("mc", "simulation")):
+                if item[kind]:
+                    summary.append(f"{label}: {len(item[kind])} file(s), e.g. {item[kind][0]}")
+                else:
+                    summary.append(f"{label}: unchanged")
+            print(f"  {channel:3}  {item['state']:8} {'; '.join(summary)}")
+            print(f"       basis: {item['basis']}")
+            if item.get("unmapped"):
+                print(f"       corrections not mapped, treated as shared: {', '.join(item['unmapped'])}")
+        print(f"[changes] report written to {self.output().path}")
 
 
 class DitauPostProcessingSubmission(law.Task):
@@ -2345,6 +2810,13 @@ class DitauPostProcessingSubmission(law.Task):
     era = luigi.Parameter(default="Run3_2022")
     channel = luigi.Parameter()
     allow_submission = luigi.BoolParameter(default=False, significant=False)
+    run_step_locally = luigi.BoolParameter(
+        default=False,
+        significant=False,
+        description="process this step in the current session instead of submitting it, "
+        "which is what HiggsDNA's own instructions do by default and what avoids a "
+        "congested queue. It governs this step alone; the analysis still goes to batch",
+    )
     config = luigi.Parameter(default=str(DEFAULT_CONFIG), significant=False)
     productions_config = luigi.Parameter(default=str(DEFAULT_PRODUCTIONS), significant=False)
     workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
@@ -2423,7 +2895,7 @@ class DitauPostProcessingSubmission(law.Task):
         return str(output)
 
     def command(self) -> list[str]:
-        return [
+        argv = [
             str(self.environment_bin() / "python"),
             f"scripts/ditau/post_processing/{self.script_name}",
             "--parent_dir",
@@ -2432,10 +2904,12 @@ class DitauPostProcessingSubmission(law.Task):
             str(self.era),
             "--channels",
             str(self.channel),
-            "--use_condor",
-            "--submission-manifest-dir",
-            str(self.records_dir()),
         ]
+        if not self.run_step_locally:
+            # HiggsDNA's run.py adds --use_condor only for a batch run; its
+            # instructions merge locally by default.
+            argv += ["--use_condor", "--submission-manifest-dir", str(self.records_dir())]
+        return argv
 
     def command_environment(self) -> dict[str, str]:
         environment = dict(os.environ)
@@ -2465,10 +2939,56 @@ class DitauPostProcessingSubmission(law.Task):
             return False
         try:
             receipt = json.loads(Path(self.output().path).read_text())
+            if receipt.get("ran_locally"):
+                # Nothing was submitted, so there is no record to verify against.
+                return True
             record = Path(receipt["submission_record"])
             return record.is_file() and sha256_file(record) == receipt["submission_record_sha256"]
         except (KeyError, OSError, json.JSONDecodeError):
             return False
+
+    def transcript_path(self) -> Path:
+        return self.intent_path().with_name(f"{self.era}__{self.channel}.command-output.log")
+
+    def verify_local_output(self, output: str) -> None:
+        """Check what a local run left behind before receipting it.
+
+        The script's exit status says only that it returned. A step that
+        knows what its script reports overrides this.
+        """
+
+    def record_local_run(self, intent: Path, output: str) -> None:
+        """Receipt for work done here rather than submitted.
+
+        There is no submission record because nothing was submitted, so the
+        receipt says so plainly rather than naming a record that does not exist.
+        """
+        transcript = self.transcript_path()
+        transcript.write_text(output + "\n")
+        self.verify_local_output(output)
+        self.output().dump(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "production": str(self.production),
+                    "era": str(self.era),
+                    "channel": str(self.channel),
+                    "step": self.state_name,
+                    "ran_locally": True,
+                    "command_output": str(transcript),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            formatter="text",
+        )
+        completed = json.loads(intent.read_text())
+        completed["status"] = "completed"
+        completed["ran_locally"] = True
+        intent.write_text(json.dumps(completed, indent=2, sort_keys=True) + "\n")
+        print(f"[{self.state_name}] {self.era} {self.channel}: completed locally")
 
     def run(self) -> None:
         if not self.allow_submission:
@@ -2513,16 +3033,24 @@ class DitauPostProcessingSubmission(law.Task):
             output = run_program(
                 self.command(), cwd=self.checkout(), env=self.command_environment()
             )
+            if self.run_step_locally:
+                self.record_local_run(intent, output)
+                return
             after = [p for p in self.records_dir().glob(self.record_pattern()) if p.is_file()]
             changed = [p for p in after if before.get(p) != sha256_file(p)]
             if len(changed) != 1:
-                transcript = intent.with_name(f"{self.era}__{self.channel}.command-output.log")
+                transcript = self.transcript_path()
                 transcript.write_text(output + "\n")
                 raise BootstrapError(
                     f"{self.script_name} returned but found {len(changed)} new or changed "
                     f"records; its captured output is at {transcript}; intent retained at {intent}"
                 )
         except Exception as exc:
+            transcript = self.transcript_path()
+            if getattr(exc, "stdout", None):
+                # A failed program's output is the only account of what it
+                # did; the error message carries just the end of it.
+                transcript.write_text(exc.stdout + "\n")
             failed = json.loads(intent.read_text())
             failed.update(
                 {
@@ -2532,6 +3060,8 @@ class DitauPostProcessingSubmission(law.Task):
                     "error": str(exc),
                 }
             )
+            if transcript.is_file():
+                failed["command_output"] = str(transcript)
             temporary.write_text(json.dumps(failed, indent=2, sort_keys=True) + "\n")
             os.replace(temporary, intent)
             raise
@@ -2588,6 +3118,7 @@ class DitauParquetToRoot(DitauPostProcessingSubmission):
             era=self.era,
             channel=self.channel,
             allow_submission=self.allow_submission,
+            run_step_locally=self.run_step_locally,
             config=self.config,
             productions_config=self.productions_config,
             workspace=self.workspace,
@@ -2606,19 +3137,42 @@ class DitauParquetToRoot(DitauPostProcessingSubmission):
             raise BootstrapError(
                 f"the {self.channel} merge has no valid receipt; run DitauMergeParquet first"
             )
-        produced = self.checkout() / self.analysis_output() / str(self.era) / str(self.channel)
-        if not produced.is_dir():
-            raise BootstrapError(f"no analysis output to convert at {produced}")
-        datasets = [item for item in produced.iterdir() if item.is_dir()]
-        unmerged = [
-            item.name for item in datasets
-            if not any(item.rglob("merged.parquet"))
-        ]
+        datasets = self.datasets()
+        unmerged = self.unmerged_datasets()
         if unmerged:
             raise BootstrapError(
                 f"{len(unmerged)} of {len(datasets)} datasets in {self.channel} have no "
                 f"merged.parquet, so the merge has not finished: {', '.join(sorted(unmerged)[:3])}"
                 + (" ..." if len(unmerged) > 3 else "")
+            )
+
+    def unmerged_datasets(self) -> list[str]:
+        """Datasets whose merge has not written its output yet."""
+        return sorted(
+            item.name for item in self.datasets() if not any(item.rglob("merged.parquet"))
+        )
+
+    def datasets(self) -> list[Path]:
+        produced = self.checkout() / self.analysis_output() / str(self.era) / str(self.channel)
+        if not produced.is_dir():
+            raise BootstrapError(f"no analysis output to convert at {produced}")
+        return [item for item in produced.iterdir() if item.is_dir()]
+
+    def verify_local_output(self, output: str) -> None:
+        """One matching row count per dataset, or no receipt.
+
+        A conversion that is killed part-way leaves a ROOT file that opens and
+        is short, which nothing downstream would notice. The script compares
+        rows with entries for each dataset and prints a verdict, so the
+        transcript must carry one OK per dataset and no FAILED.
+        """
+        expected = len(self.datasets())
+        ok = output.count("Check status: OK")
+        failed = output.count("Check status: FAILED")
+        if failed or ok != expected:
+            raise BootstrapError(
+                f"the {self.channel} conversion reported {ok} of {expected} datasets OK and "
+                f"{failed} FAILED; its output is at {self.transcript_path()}"
             )
 
 
@@ -2707,16 +3261,106 @@ class TidalControlPlotPlan(law.Task):
                     "output_path": str(self.plot_output()),
                     "parameter_path": str(self.parameter_path()),
                     "scheme": self.SCHEME,
+                    # The adjusted parameters are written by this task, so what
+                    # they are derived from is part of what it produced.
+                    "parameter_adjustment": self.parameter_adjustment(),
                 },
                 sort_keys=True,
             ).encode()
         )
+        adjustment = self.parameter_adjustment()
+        if adjustment is not None:
+            for name in adjustment["files"]:
+                digest.update(sha256_file(Path(adjustment["source"]) / name).encode())
         return digest.hexdigest()
 
-    def parameter_path(self) -> Path:
+    def source_parameter_path(self) -> Path:
         # HiggsTauTauPlot reads <parameter_path>/<era>/params.yaml, which is what
         # the stitching and params step produces.
         return self.repository("HiggsDNA") / "scripts/ditau/config"
+
+    def parameter_path(self) -> Path:
+        """Where the plots read their parameters from.
+
+        A production over a share of its inputs gets its own copy, per channel,
+        with the simulation brought back to the share the data got. The
+        parameters of the full samples stay untouched in the checkout.
+        """
+        if self.file_selection() is None:
+            return self.source_parameter_path()
+        return self.state_dir() / f"parameters__{self.channel}"
+
+    #: the parameter files the plots may read for one era
+    PARAMETER_FILES = ("params.yaml", "params_DYfiltered.yaml")
+
+    def file_selection(self) -> dict[str, object] | None:
+        """What the production plan cut from this channel's manifest, if anything."""
+        if input_fraction(self.production_config()) >= 1:
+            return None
+        plan_path = self.state_dir().parent.parent / "plan.json"
+        try:
+            plan = json.loads(plan_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BootstrapError(
+                f"the production processes a share of its inputs, so the plots need the "
+                f"production plan at {plan_path}; run DitauProductionPlan first"
+            ) from exc
+        for command in plan.get("commands", []):
+            if command.get("era") == str(self.era) and command.get("channel") == str(self.channel):
+                if "file_selection" not in command:
+                    raise BootstrapError(
+                        f"the production plan at {plan_path} records no file selection for "
+                        f"{self.era} {self.channel}; regenerate it"
+                    )
+                return command["file_selection"]
+        raise BootstrapError(
+            f"the production plan at {plan_path} has no command for {self.era} {self.channel}"
+        )
+
+    def parameter_scales(self) -> dict[str, float]:
+        """Per-sample factors on the effective-event counts.
+
+        A simulated sample processed at share s against data at share d stands
+        s/d times too high, because its parameters are those of the full sample.
+        Scaling its effective events by s/d brings it back. With every file
+        taken as equal this is exact for the simulation; the data's own share
+        is what the plots are then normalised to.
+        """
+        selection = self.file_selection()
+        if selection is None:
+            return {}
+        data_share = selection.get("achieved_data")
+        if not data_share:
+            raise BootstrapError(
+                f"the file selection for {self.era} {self.channel} has no data, so there is "
+                "no share to normalise the simulation to"
+            )
+        return {
+            name: item["achieved"] / data_share
+            for name, item in selection["datasets"].items()
+            if item["kind"] == "mc"
+        }
+
+    def parameter_adjustment(self) -> dict[str, object] | None:
+        scales = self.parameter_scales()
+        if not scales:
+            return None
+        source = self.source_parameter_path() / str(self.era)
+        files = [name for name in self.PARAMETER_FILES if (source / name).is_file()]
+        if "params.yaml" not in files:
+            raise BootstrapError(
+                f"the plots need {source / 'params.yaml'}; run DitauStitchingAndParams first"
+            )
+        return {
+            "source": str(source),
+            "target": str(self.parameter_path() / str(self.era)),
+            "files": files,
+            "scales": scales,
+            "note": (
+                f"effective events scaled to the data's share of files for "
+                f"{self.era} {self.channel}"
+            ),
+        }
 
     def complete(self) -> bool:
         if not self.output().exists():
@@ -2727,7 +3371,7 @@ class TidalControlPlotPlan(law.Task):
             for line in written.splitlines():
                 if line.startswith(marker):
                     return line[len(marker):].strip() == self.current_fingerprint()
-        except OSError:
+        except (OSError, BootstrapError):
             return False
         return False
 
@@ -2752,6 +3396,7 @@ class TidalControlPlotPlan(law.Task):
             "input_folder": str(self.analysis_output()),
             "output_path": str(self.plot_output()),
             "parameter_path": str(self.parameter_path()),
+            "parameter_adjustment": self.parameter_adjustment(),
             "target": self.output().path,
             "fingerprint": self.current_fingerprint(),
         }
@@ -2794,6 +3439,27 @@ config = {
         channel: source[channel],
     },
 }
+
+adjustment = p.get("parameter_adjustment")
+if adjustment:
+    import os
+    os.makedirs(adjustment["target"], exist_ok=True)
+    for name in adjustment["files"]:
+        with open(os.path.join(adjustment["source"], name)) as handle:
+            parameters = yaml.safe_load(handle)
+        scaled = []
+        for sample, factor in adjustment["scales"].items():
+            entry = parameters.get(sample)
+            if isinstance(entry, dict) and "eff" in entry:
+                entry["eff"] = entry["eff"] * factor
+                scaled.append(sample)
+        with open(os.path.join(adjustment["target"], name), "w") as handle:
+            handle.write("# workflow-automation-adjusted: " + adjustment["note"] + "\\n")
+            handle.write(
+                "# Derived from " + os.path.join(adjustment["source"], name)
+                + "; " + str(len(scaled)) + " samples scaled.\\n"
+            )
+            yaml.safe_dump(parameters, handle, default_flow_style=False)
 
 with open(p["target"], "w") as handle:
     handle.write("# workflow-automation-fingerprint: " + p["fingerprint"] + "\\n")
@@ -2899,11 +3565,8 @@ class TidalControlPlotSubmission(law.Task):
         clearly; it simply has nothing for that sample.
         """
         plan = self.plan()
-        events = plan.analysis_output() / str(self.era) / str(self.channel)
-        if not events.is_dir():
-            raise BootstrapError(f"no analysis output for {self.channel} at {events}")
-        datasets = [item for item in events.iterdir() if item.is_dir()]
-        missing = [item.name for item in datasets if not any(item.rglob("merged.root"))]
+        datasets = self.datasets()
+        missing = self.unconverted_datasets()
         if missing:
             raise BootstrapError(
                 f"{len(missing)} of {len(datasets)} datasets in {self.channel} have no "
@@ -2913,6 +3576,18 @@ class TidalControlPlotSubmission(law.Task):
         params = plan.parameter_path() / str(self.era) / "params.yaml"
         if not params.is_file():
             raise BootstrapError(f"the plots need {params}; run DitauStitchingAndParams first")
+
+    def datasets(self) -> list[Path]:
+        events = self.plan().analysis_output() / str(self.era) / str(self.channel)
+        if not events.is_dir():
+            raise BootstrapError(f"no analysis output for {self.channel} at {events}")
+        return [item for item in events.iterdir() if item.is_dir()]
+
+    def unconverted_datasets(self) -> list[str]:
+        """Datasets whose conversion has not written its ROOT file yet."""
+        return sorted(
+            item.name for item in self.datasets() if not any(item.rglob("merged.root"))
+        )
 
     def run(self) -> None:
         if not self.allow_submission:
@@ -3003,3 +3678,221 @@ class TidalControlPlotSubmission(law.Task):
         completed["status"] = "completed"
         intent.write_text(json.dumps(completed, indent=2, sort_keys=True) + "\n")
         print(f"[plots] {self.era} {self.channel}: submitted, record {record.name}")
+
+
+class TidalCombinedPlots(law.Task):
+    """Combine one channel's control plots across every era of the production.
+
+    Each era's plots are made separately, and TIDAL's own script adds the
+    datacards up and draws the sum with the summed luminosity. It runs here
+    rather than on the farm: a few dozen small files per channel. It refuses
+    until every era has the same set of datacards, since a channel whose plot
+    jobs are still running would otherwise be combined from a partial set.
+    """
+
+    SCHEME = TidalControlPlotPlan.SCHEME
+
+    production = luigi.Parameter(default="cp_2022_test")
+    channel = luigi.Parameter()
+    config = luigi.Parameter(default=str(DEFAULT_CONFIG), significant=False)
+    productions_config = luigi.Parameter(default=str(DEFAULT_PRODUCTIONS), significant=False)
+    workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
+    environment_root = luigi.OptionalParameter(default=None, significant=False)
+
+    def production_config(self) -> dict[str, object]:
+        data = json.loads(Path(self.productions_config).read_text())
+        try:
+            return data["productions"][str(self.production)]
+        except KeyError as exc:
+            raise BootstrapError(f"unknown production {self.production!r}") from exc
+
+    def eras(self) -> list[str]:
+        return list(self.production_config()["eras"])
+
+    def plan_for(self, era: str) -> TidalControlPlotPlan:
+        return TidalControlPlotPlan(
+            production=self.production,
+            era=era,
+            channel=self.channel,
+            config=self.config,
+            productions_config=self.productions_config,
+            workspace=self.workspace,
+            environment_root=self.environment_root,
+        )
+
+    def state_dir(self) -> Path:
+        return (
+            Path(self.workspace).expanduser().resolve()
+            / ".workflow_automation"
+            / "productions"
+            / str(self.production)
+            / "plots"
+            / "combined"
+        )
+
+    def config_path(self) -> Path:
+        return self.state_dir() / f"config__{self.channel}.yaml"
+
+    def record_path(self) -> Path:
+        return self.state_dir() / "combined-records" / f"{self.channel}.json"
+
+    def output(self) -> law.LocalFileTarget:
+        return law.LocalFileTarget(
+            str(self.state_dir() / "combined-receipts" / f"{self.channel}.json")
+        )
+
+    def plot_output(self) -> Path:
+        return self.plan_for(self.eras()[0]).plot_output()
+
+    def datacards(self, era: str) -> dict[str, Path]:
+        """One era's datacards for the channel, keyed by their era-free name."""
+        directory = self.plot_output() / era / self.SCHEME / str(self.channel)
+        found = {}
+        for path in sorted(directory.glob("datacard_*.root")):
+            found[path.name.replace(f"_{era}.root", ".root")] = path
+        return found
+
+    def check_precondition(self) -> None:
+        eras = self.eras()
+        if len(eras) < 2:
+            raise BootstrapError(
+                f"production {self.production!r} has only {eras}; there is nothing to combine"
+            )
+        names = None
+        for era in eras:
+            found = self.datacards(era)
+            if not found:
+                raise BootstrapError(
+                    f"no datacards for {era} {self.channel} under "
+                    f"{self.plot_output() / era / self.SCHEME / str(self.channel)}; submit and "
+                    "finish that era's plots first"
+                )
+            if names is None:
+                names = set(found)
+            elif set(found) != names:
+                odd = sorted(set(found) ^ names)
+                raise BootstrapError(
+                    f"{era} {self.channel} has a different set of datacards from {eras[0]} "
+                    f"({len(odd)} differ, e.g. {odd[0]}); the plots are not finished for one "
+                    "of them, or were made from different configurations"
+                )
+
+    def expected_inputs(self) -> dict[str, str]:
+        return {
+            str(path): sha256_file(path)
+            for era in self.eras()
+            for path in self.datacards(era).values()
+        }
+
+    def complete(self) -> bool:
+        # The combination is as much a product of TIDAL's plotting code as of
+        # the datacards, so a new TIDAL commit makes it stale too.
+        if not self.output().exists():
+            return False
+        try:
+            receipt = json.loads(Path(self.output().path).read_text())
+            return (
+                receipt["inputs"] == self.expected_inputs()
+                and receipt["tidal_commit"] == run_git(["rev-parse", "HEAD"], cwd=self.tidal())
+                and all(Path(item).is_file() for item in receipt["outputs"])
+            )
+        except (BootstrapError, KeyError, OSError, json.JSONDecodeError):
+            return False
+
+    def environment_bin(self) -> Path:
+        repositories = {item.name: item for item in load_repositories(Path(self.config))}
+        base = (
+            Path(self.environment_root).expanduser().resolve()
+            if self.environment_root
+            else Path(self.workspace).expanduser().resolve() / ".environments"
+        )
+        return base / repositories["TIDAL"].directory / "bin"
+
+    def command_environment(self) -> dict[str, str]:
+        repositories = {item.name: item for item in load_repositories(Path(self.config))}
+        return runtime_environment(repositories["TIDAL"], self.environment_bin().parent)
+
+    def tidal(self) -> Path:
+        repositories = {item.name: item for item in load_repositories(Path(self.config))}
+        return Path(self.workspace).expanduser().resolve() / repositories["TIDAL"].directory
+
+    def write_config(self) -> None:
+        """The first era's plot configuration, listing every era instead of one.
+
+        The per-era configurations come from one template, so any of them
+        describes the plots; the eras are what the combination adds.
+        """
+        eras = self.eras()
+        source = self.plan_for(eras[0]).output().path
+        if not Path(source).is_file():
+            raise BootstrapError(f"no plot configuration for {eras[0]} {self.channel} at {source}")
+        self.config_path().parent.mkdir(parents=True, exist_ok=True)
+        parameters = {"source": source, "eras": eras, "target": str(self.config_path())}
+        run_program(
+            [str(self.environment_bin() / "python"), "-c", _COMBINED_CONFIG_SCRIPT, json.dumps(parameters)],
+            cwd=self.tidal(),
+        )
+
+    def run(self) -> None:
+        self.check_precondition()
+        self.write_config()
+        record = self.record_path()
+        record.parent.mkdir(parents=True, exist_ok=True)
+        if record.exists():
+            record.unlink()
+        run_program(
+            [
+                str(self.environment_bin() / "python"),
+                "Draw/scripts/combine_eras.py",
+                "--config",
+                str(self.config_path()),
+                "--record",
+                str(record),
+            ],
+            cwd=self.tidal(),
+            env=self.command_environment(),
+        )
+        if not record.is_file():
+            raise BootstrapError(f"combine_eras returned without writing its record at {record}")
+        combined = json.loads(record.read_text())["combined"]
+        outputs = [item["output"] for item in combined]
+        missing = [item for item in outputs if not Path(item).is_file()]
+        expected = len(self.datacards(self.eras()[0]))
+        if missing or len(outputs) != expected:
+            raise BootstrapError(
+                f"combine_eras reported {len(outputs)} combined file(s) for {expected} datacards, "
+                f"{len(missing)} missing on disk; see its record at {record}"
+            )
+        receipt = {
+            "schema_version": 1,
+            "combined_at": datetime.now(timezone.utc).isoformat(),
+            "production": str(self.production),
+            "channel": str(self.channel),
+            "eras": self.eras(),
+            "config": str(self.config_path()),
+            "record": str(record),
+            "tidal_commit": run_git(["rev-parse", "HEAD"], cwd=self.tidal()),
+            "inputs": self.expected_inputs(),
+            "outputs": outputs,
+        }
+        Path(self.output().path).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.output().path).write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(
+            f"[combine] {self.channel}: {len(outputs)} plots combined over "
+            f"{', '.join(self.eras())} under {Path(outputs[0]).parent if outputs else '-'}"
+        )
+
+
+#: Rendered by the TIDAL environment, which has PyYAML, like the plot plan.
+_COMBINED_CONFIG_SCRIPT = """
+import json, sys, yaml
+
+p = json.loads(sys.argv[1])
+with open(p["source"]) as handle:
+    config = yaml.safe_load(handle)
+config["eras"] = list(p["eras"])
+with open(p["target"], "w") as handle:
+    handle.write("# Generated from " + p["source"] + " for the eras " + ", ".join(p["eras"]) + ".\\n")
+    yaml.safe_dump(config, handle, default_flow_style=False, sort_keys=False)
+"""
+

@@ -18,7 +18,8 @@ immediately on a missing import; a blanket retry policy would have run them all 
 | `walltime` | Condor removing the job for exceeding `MaxRuntime` | yes, with more time |
 | `infrastructure` | eviction, shadow exceptions, transfer failures | yes, unchanged |
 | `incomplete` | started and produced output, never reached its completion marker, gave no reason | yes, unchanged |
-| `application` | a Python traceback, import error, or syntax error | **no** |
+| `application` | a Python traceback, import error, or syntax error | **no**, unless `--after-fix` |
+| `race` | two jobs of one dataset creating the same directory | yes, unchanged |
 
 Resource limits are checked before application errors on purpose. A job killed for exceeding its
 memory often dies part-way through unwinding a traceback, and reading that traceback as a code fault
@@ -146,3 +147,12 @@ has decided that is the right trade.
 
 The reachable dead end is a job needing more than 8GB within ten hours: at two cores no slot provides
 it. Such a job deserves a human look.
+
+## After fixing the code
+
+An application failure is never retried on its own: the same code fails the same way. Once the
+fault is fixed and the checkout pinned to the fix, pass `--after-fix` together with
+`--allow-submission` and the failed jobs are resubmitted with the resources they ran with. It is
+refused while the checkout is still at the commit the submission recorded, where the receipt
+records one. Jobs read the checkout when they start, so jobs still queued at the time of the fix
+run the fixed code too.

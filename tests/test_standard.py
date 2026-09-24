@@ -196,3 +196,194 @@ class StandardAnalysisStatusTests(unittest.TestCase):
                 for c in ("tt", "ee", "mm")
             ]}))
             self.assertEqual(task.plan_command()["channel"], "ee")
+
+
+class ChangeReportTests(unittest.TestCase):
+    """Item 3: which channels a HiggsDNA change reaches, and for which inputs."""
+
+    def setup(self, root: Path, channel="mt"):
+        from tests.test_dependencies import fake_checkout
+        from workflow_automation import dependencies
+
+        checkout = fake_checkout(root)
+        (root / "repositories.json").write_text(
+            json.dumps(
+                {
+                    "repositories": {
+                        "HiggsDNA": {
+                            "url": "https://example.invalid/HiggsDNA.git",
+                            "revision": "x",
+                            "commit": "a" * 40,
+                            "directory": "HiggsDNA",
+                        }
+                    }
+                }
+            )
+        )
+        (root / "productions.json").write_text(
+            json.dumps(
+                {
+                    "productions": {
+                        "test": {
+                            "analysis_type": "cp",
+                            "eras": ["Run3_2022"],
+                            "channels": [channel],
+                            "output": "output/test",
+                        }
+                    }
+                }
+            )
+        )
+        analysis = checkout / f"scripts/ditau/config/ditau_analysis_{channel}.json"
+        analysis.write_text(
+            json.dumps(
+                {
+                    "corrections": ["Pileup", "Tau_EnergyScale"],
+                    "corrections_data": ["Jet_EnergyCorrection"],
+                    "metaconditions": "Era2022_ditau",
+                }
+            )
+        )
+        state = root / ".workflow_automation/productions/test"
+        state.mkdir(parents=True)
+        command = {
+            "stage": "standard-analysis",
+            "era": "Run3_2022",
+            "channel": channel,
+            "submits_jobs": True,
+            "cwd": str(checkout),
+            "environment_bin": str(root / "envbin"),
+            "argv": [
+                "python", "run.py", "--json-analysis", str(analysis), "--channels", channel,
+                "--submission-manifest-dir", str(state / "submission-records"),
+            ],
+        }
+        (state / "plan.json").write_text(
+            json.dumps({"input_fingerprint": "fp", "commands": [command]})
+        )
+        task = DitauStandardAnalysisSubmission(
+            production="test", era="Run3_2022", channel=channel, allow_submission=True,
+            config=str(root / "repositories.json"), productions_config=str(root / "productions.json"),
+            workspace=str(root),
+        )
+        return task, checkout, state, dependencies
+
+    def record_submission(self, task, checkout, state, dependencies, with_snapshot=True):
+        """A receipt as a submission would have left it."""
+        sets = task.dependency_sets()
+        receipt = {
+            "plan_fingerprint": "fp",
+            "submitted_at": "2026-09-04T09:12:30+00:00",
+            "submission_record": str(state / "submission-records/x.json"),
+        }
+        if with_snapshot:
+            task.write_snapshot(sets)
+            receipt["dependency_snapshot"] = str(task.snapshot_path())
+        (state / "standard-receipts").mkdir(exist_ok=True)
+        (state / "standard-receipts/Run3_2022__mt.json").write_text(json.dumps(receipt))
+        (state / "standard-intents").mkdir(exist_ok=True)
+        (state / "standard-intents/Run3_2022__mt.json").write_text(
+            json.dumps({"status": "completed", "started_at": "2026-09-04T09:12:30+00:00"})
+        )
+        return sets
+
+    def test_an_unchanged_checkout_leaves_the_channel_current(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task, checkout, state, dependencies = self.setup(Path(temporary_directory))
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                self.record_submission(task, checkout, state, dependencies)
+
+                changes = task.changes()
+
+            self.assertEqual(changes["state"], "current")
+            self.assertIn("snapshot recorded at submission", changes["basis"])
+
+    def test_a_simulation_only_change_does_not_reach_the_data(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task, checkout, state, dependencies = self.setup(Path(temporary_directory))
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                self.record_submission(task, checkout, state, dependencies)
+                edited = checkout / "higgs_dna/systematics/ditau/tau_systematics.py"
+                edited.write_text(edited.read_text() + "# a fix to the tau energy scale\n")
+
+                changes = task.changes()
+
+            self.assertEqual(changes["state"], "changed")
+            self.assertEqual(changes["data"], [])
+            self.assertEqual(changes["mc"], ["higgs_dna/systematics/ditau/tau_systematics.py"])
+
+    def test_a_channel_never_submitted_is_said_so(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task, checkout, state, dependencies = self.setup(Path(temporary_directory))
+
+            self.assertEqual(task.changes()["state"], "not submitted")
+
+    def test_superseding_is_refused_when_nothing_the_channel_reads_changed(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task, checkout, state, dependencies = self.setup(Path(temporary_directory))
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                self.record_submission(task, checkout, state, dependencies)
+                # A change to code the ditau workflow never imports.
+                (checkout / "higgs_dna/tools/diphoton_mva.py").write_text("# new\n")
+
+                with self.assertRaisesRegex(BootstrapError, "no reason to submit it again"):
+                    task.supersede_earlier()
+            self.assertTrue((state / "standard-receipts/Run3_2022__mt.json").is_file())
+
+    def test_superseding_moves_the_earlier_state_aside_and_says_why(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task, checkout, state, dependencies = self.setup(Path(temporary_directory))
+            with patch("workflow_automation.tasks.run_git", return_value="a" * 40):
+                self.record_submission(task, checkout, state, dependencies)
+                for relative in ("merge-receipts/Run3_2022__mt.json", "plots/Run3_2022/plot-receipts/mt.json"):
+                    (state / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (state / relative).write_text("{}")
+                edited = checkout / "higgs_dna/workflows/ditau.py"
+                edited.write_text(edited.read_text() + "# a fix to the selection\n")
+
+                archive = task.supersede_earlier()
+
+            for relative in (
+                "standard-receipts/Run3_2022__mt.json",
+                "standard-intents/Run3_2022__mt.json",
+                "merge-receipts/Run3_2022__mt.json",
+                "plots/Run3_2022/plot-receipts/mt.json",
+            ):
+                self.assertFalse((state / relative).exists(), relative)
+                self.assertTrue((archive / relative).is_file(), relative)
+            why = json.loads((archive / "why.json").read_text())
+            self.assertEqual(why["changes"]["data"], ["higgs_dna/workflows/ditau.py"])
+            self.assertIn("merge-receipts/Run3_2022__mt.json", why["moved"])
+
+    def test_asking_to_supersede_makes_the_task_run_again(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task, checkout, state, dependencies = self.setup(Path(temporary_directory))
+            superseding = DitauStandardAnalysisSubmission(
+                production="test", era="Run3_2022", channel="mt", allow_submission=True,
+                supersede=True, config=task.config, productions_config=task.productions_config,
+                workspace=task.workspace,
+            )
+            self.assertFalse(superseding.complete())
+
+    def test_a_submission_records_what_its_jobs_read(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task, checkout, state, dependencies = self.setup(Path(temporary_directory))
+            records = state / "submission-records"
+            records.mkdir()
+
+            def fake_run(argv, cwd=None, env=None):
+                (records / "09_09_2026__Run3_2022__mt__Events.json").write_text('{"jobs": 1}')
+                return "submitted"
+
+            with patch("workflow_automation.tasks.run_git", return_value="b" * 40), patch.object(
+                DitauStandardAnalysisReadiness, "complete", return_value=True
+            ), patch("workflow_automation.tasks.run_program", side_effect=fake_run):
+                task.run()
+
+            receipt = json.loads((state / "standard-receipts/Run3_2022__mt.json").read_text())
+            self.assertEqual(receipt["higgsdna_commit"], "b" * 40)
+            snapshot = json.loads(Path(receipt["dependency_snapshot"]).read_text())
+            self.assertEqual(snapshot["channel"], "mt")
+            self.assertIn("higgs_dna/workflows/ditau.py", snapshot["snapshot"]["shared"])
+            self.assertIn("higgs_dna/systematics/ditau/tau_systematics.py", snapshot["snapshot"]["mc"])
+            self.assertNotIn("higgs_dna/systematics/ditau/tau_systematics.py", snapshot["snapshot"]["data"])

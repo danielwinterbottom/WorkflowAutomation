@@ -3,7 +3,7 @@
     "HiggsDNA": {
       "url": "https://gitlab.cern.ch/dwinterb/HiggsDNA.git",
       "revision": "workflowautomation",
-      "commit": "0d0d7dccc4a8a54ad7a18af81407056bbd282acd",
+      "commit": "f93d78c9769fc002f0fc284e34d82189e34269e1",
       "directory": "HiggsDNA",
       "environment_file": "environment.yml",
       "install_extras": "dev",
@@ -17,7 +17,7 @@
     "TIDAL": {
       "url": "git@github.com:Imperial-HiggsTauTau-Group/TIDAL.git",
       "revision": "workflowautomation",
-      "commit": "1d07973545ebeb2522a3a5e0dc5f8ae22054bcf3",
+      "commit": "acc5e51a4109672a7d8a2f4bf2b1f2f2bf7d8bcc",
       "directory": "TIDAL",
       "environment_file": "environment.yml",
       "pip_install_dependencies": false,

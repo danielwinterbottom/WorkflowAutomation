@@ -11,6 +11,7 @@ from workflow_automation.batch import (
     Demand,
     INFRASTRUCTURE,
     MEMORY,
+    RACE,
     WALLTIME,
     classify_failure,
     load_site,
@@ -97,6 +98,11 @@ class EscalationTests(unittest.TestCase):
     def test_application_errors_are_never_resubmitted(self):
         with self.assertRaisesRegex(BootstrapError, "not resubmittable"):
             self.site.next_step(APPLICATION, None)
+
+    def test_a_lost_race_is_simply_run_again(self):
+        slot, demand = self.site.next_step(WALLTIME, None)
+        again, _ = self.site.next_step(RACE, slot, demand)
+        self.assertEqual(again, slot)
 
     def test_escalation_terminates(self):
         slot, demand = self.site.next_step(WALLTIME, None)
@@ -253,6 +259,24 @@ class ConfigurationTests(unittest.TestCase):
             path.write_text(json.dumps({"sites": {"empty": {"node_classes": []}}}))
             with self.assertRaisesRegex(BootstrapError, "no node classes"):
                 load_site(path, "empty")
+
+
+    def test_two_jobs_creating_one_directory_is_a_race_not_a_fault(self):
+        # What HiggsDNA wrote when two jobs of one dataset made the output
+        # directory at the same moment: a traceback, but not a code fault.
+        stderr = (
+            "Traceback (most recent call last):\n"
+            '  File "higgs_dna/workflows/ditau.py", line 314, in process\n'
+            "    os.makedirs(out_path)\n"
+            "FileExistsError: [Errno 17] File exists: 'output/effective/x/Run3_2022EE/ZH/'\n"
+            "\nThe above exception was the direct cause of the following exception:\n"
+            "Exception: Failed processing file: WorkItem(dataset='ZH')\n"
+        )
+        self.assertEqual(classify_failure(stderr_text=stderr), RACE)
+
+    def test_a_plain_traceback_is_still_an_application_error(self):
+        stderr = "Traceback (most recent call last):\n  ...\nKeyError: 'GenPart'\n"
+        self.assertEqual(classify_failure(stderr_text=stderr), APPLICATION)
 
 
 if __name__ == "__main__":

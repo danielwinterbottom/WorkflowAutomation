@@ -5,6 +5,32 @@ Commands only. What each one means is in [`ditau-production.md`](ditau-productio
 
 Everything here is for the `cp_2022_test` production and the `Run3_2022` era. Substitute your own.
 
+## From scratch
+
+Starting on a machine with nothing but this repository checked out:
+
+```bash
+cd /vols/cms/dw515/WorkflowAutomation
+./workflow setup-controller                  # the project-local environment with law
+source .venv/bin/activate
+WORKSPACE=/vols/cms/dw515/WorkflowAutomation/workspaces   # durable, user-owned, not /tmp
+
+# clone HiggsDNA and TIDAL at their pinned commits and build their environments
+for repo in HiggsDNA TIDAL; do
+  law run workflow_automation.tasks.RepositoryEnvironment \
+    --repository $repo --workspace "$WORKSPACE" --local-scheduler
+done
+
+./workflow diagnose --workspace "$WORKSPACE"   # read-only check of tools, proxy and checkouts
+```
+
+Then create the grid proxy (next section), describe the production in `config/productions.json`
+(see [`ditau-production.md`](ditau-production.md)), and run `DitauAdvance` for each era followed
+by `TidalCombinedPlots` for each channel, as below. The step-by-step sections after that are the
+same chain one task at a time, for inspecting or redoing a single stage. Background on the
+controller, checkouts and the workspace is in the [README](../README.md) and
+[`workflow-steps.md`](workflow-steps.md).
+
 ## Once per shell
 
 ```bash
@@ -23,7 +49,34 @@ voms-proxy-info --file "$X509_USER_PROXY" --timeleft        # 0 means expired
 voms-proxy-init --rfc --voms cms --valid 192:00 --out "${HOME}/cms.proxy"
 ```
 
-## The whole chain
+## The whole era in one command
+
+`DitauAdvance` walks an era through every stage below in order: discovery and the plan, the
+effective-event trees, their status and any resubmission, the counts, stitching and params, the
+standard analysis per channel, then the merge, conversion and control plots per channel. It
+performs whatever the era is ready for and reports what it is waiting on; with `--wait` it keeps
+polling. It stops for anything a person must look at: a missing proxy, an attempt that left an
+unresolved intent, jobs that failed in the code.
+
+```bash
+# one pass: do what can be done now, say what is being waited on
+law run workflow_automation.drive.DitauAdvance \
+  --production cp_2022_test --era Run3_2022EE \
+  --workspace /vols/cms/dw515/WorkflowAutomation/workspaces \
+  --allow-submission --local-scheduler
+
+# keep going until the plots are submitted (poll every 10 minutes); run it under nohup or tmux
+law run workflow_automation.drive.DitauAdvance \
+  --production cp_2022_test --era Run3_2022EE \
+  --workspace /vols/cms/dw515/WorkflowAutomation/workspaces \
+  --allow-submission --wait --local-scheduler
+```
+
+Add `--allow-overwrite` when the era's committed counts, stitching and params carry no workflow
+provenance, as for an era first processed outside the workflow. Every submission still goes
+through the task that owns it, so the steps below remain the way to inspect or redo one stage.
+
+## The whole chain, step by step
 
 Each step is safe to rerun: a task that is already satisfied does nothing.
 
@@ -78,6 +131,17 @@ law run workflow_automation.tasks.DitauStandardAnalysisStatus \
   --production cp_2022_test --era Run3_2022 --channel tt \
   --workspace /vols/cms/dw515/WorkflowAutomation/workspaces --local-scheduler
 
+# after a HiggsDNA change: which channels does it reach, for data and for simulation?
+law run workflow_automation.tasks.DitauStandardAnalysisChanges \
+  --production cp_2022_test --era Run3_2022 \
+  --workspace /vols/cms/dw515/WorkflowAutomation/workspaces --local-scheduler
+
+# redo one channel the report says has changed; refused when nothing it reads changed
+law run workflow_automation.tasks.DitauStandardAnalysisSubmission \
+  --production cp_2022_test --era Run3_2022 --channel tt \
+  --workspace /vols/cms/dw515/WorkflowAutomation/workspaces \
+  --allow-submission --supersede --local-scheduler
+
 # only if that reported failures
 law run workflow_automation.tasks.DitauStandardAnalysisResubmission \
   --production cp_2022_test --era Run3_2022 --channel tt \
@@ -117,4 +181,12 @@ jobs are running, that there is no receipt, and read
 
 ```bash
 .venv/bin/python -m unittest discover -s tests
+```
+
+## Combining the eras, per channel
+
+```bash
+law run workflow_automation.tasks.TidalCombinedPlots \
+  --production cp_2022_test --channel mm \
+  --workspace /vols/cms/dw515/WorkflowAutomation/workspaces --local-scheduler
 ```
