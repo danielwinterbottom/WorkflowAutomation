@@ -3201,6 +3201,17 @@ class TidalControlPlotPlan(law.Task):
     workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
     environment_root = luigi.OptionalParameter(default=None, significant=False)
 
+    def requires(self) -> RepositoryEnvironment:
+        # The template is read from TIDAL's checkout and the configuration is
+        # rendered by its environment, so both are built here when absent,
+        # as HiggsDNA's are by the production plan.
+        return RepositoryEnvironment(
+            repository="TIDAL",
+            config=self.config,
+            workspace=self.workspace,
+            environment_root=self.environment_root,
+        )
+
     def production_config(self) -> dict[str, object]:
         data = json.loads(Path(self.productions_config).read_text())
         try:
@@ -3698,6 +3709,14 @@ class TidalCombinedPlots(law.Task):
     productions_config = luigi.Parameter(default=str(DEFAULT_PRODUCTIONS), significant=False)
     workspace = luigi.Parameter(default=str(DEFAULT_WORKSPACE), significant=False)
     environment_root = luigi.OptionalParameter(default=None, significant=False)
+
+    def requires(self) -> RepositoryEnvironment:
+        return RepositoryEnvironment(
+            repository="TIDAL",
+            config=self.config,
+            workspace=self.workspace,
+            environment_root=self.environment_root,
+        )
 
     def production_config(self) -> dict[str, object]:
         data = json.loads(Path(self.productions_config).read_text())

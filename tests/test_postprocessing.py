@@ -298,6 +298,13 @@ class PlotPlanFingerprintTests(unittest.TestCase):
             productions_config=str(config), workspace=str(root),
         )
 
+    def test_the_plot_plan_builds_the_tidal_environment_it_renders_with(self):
+        from workflow_automation.tasks import RepositoryEnvironment
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            requirement = self.plan(Path(temporary_directory)).requires()
+        self.assertIsInstance(requirement, RepositoryEnvironment)
+        self.assertEqual(requirement.repository, "TIDAL")
+
     def test_moving_the_output_rebuilds_the_configuration(self):
         # Otherwise the configuration keeps naming somewhere the products are not.
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -454,7 +461,11 @@ class CombinedPlotsTests(unittest.TestCase):
                                           "HiggsDNA": {"url": "u", "revision": "r", "commit": "c" * 40, "directory": "HiggsDNA"}}})
         )
         (root / "productions.json").write_text(
-            json.dumps({"productions": {"test": {"analysis_type": "cp", "output": "output/test", "eras": list(eras), "channels": ["mm"]}}})
+            json.dumps({"productions": {"test": {
+                "analysis_type": "cp", "output": "output/test", "eras": list(eras), "channels": ["mm"],
+                # keep the plots inside the temporary directory, not the repository's output
+                "output_root": str(root / "out"),
+            }}})
         )
         task = TidalCombinedPlots(
             production="test", channel="mm", config=str(root / "repositories.json"),
@@ -469,6 +480,13 @@ class CombinedPlotsTests(unittest.TestCase):
         Path(plan).parent.mkdir(parents=True, exist_ok=True)
         Path(plan).write_text("eras:\n- Run3_2022\nchannels:\n- mm\n")
         return task
+
+    def test_the_combination_builds_the_tidal_environment_too(self):
+        from workflow_automation.tasks import RepositoryEnvironment
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            task = self.setup(Path(temporary_directory))
+            self.assertIsInstance(task.requires(), RepositoryEnvironment)
+            self.assertEqual(task.requires().repository, "TIDAL")
 
     def test_datacards_are_matched_across_eras_by_their_era_free_name(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
